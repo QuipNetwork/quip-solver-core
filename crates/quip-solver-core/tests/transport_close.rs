@@ -157,7 +157,7 @@ async fn prepare(
     send(
         tx,
         coord_msg::Msg::Welcome(wire::Welcome {
-            protocol_version: 2,
+            protocol_version: quip_protocol::session::PROTOCOL_VERSION,
         }),
     )
     .await?;

@@ -1,3 +1,26 @@
+# Migrating to protocol version 3
+
+This release speaks protocol version 3 and rejects a version 2 `Welcome`.
+Update the coordinator first.
+A coordinator that supports both versions follows the [version 3 upgrade guide](docs/coordinator-upgrade-v3.md).
+
+## Solvers
+
+A Rust solver needs no code change for the handshake.
+The session states version 3 and checks `Welcome` through `PROTOCOL_VERSION`.
+
+`SampleParams.beta_range` and `SampleParams.schedule` now carry values in session mode.
+Before this release, the session always passed `None` and `Geometric`.
+A solver that builds its ladder from these two fields in `--solve` mode needs no change.
+A solver that keys a cache or a batch on the ladder must key on both fields.
+A linear schedule reaches only a solver that lists `LINEAR_SCHEDULE_FEATURE`.
+
+## Tests and tools that act as a coordinator
+
+Change `Welcome { protocol_version: 2 }` to version 3, or to the version from `Hello`.
+A literal `Configure` or `IsingProblem` that lists every field needs `beta_range: None` and `beta_schedule: 0`.
+The family conformance case `hello-protocol-version-2` is now `hello-protocol-version`.
+
 # Migrating to quip-solver-core 0.0.3
 
 ## Identity limits

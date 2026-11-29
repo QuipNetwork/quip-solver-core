@@ -7,7 +7,7 @@ from quip.v1 import miner_pb2
 from quip_solver_core._core import families
 
 # Protocol version this SDK speaks. Welcome.protocol_version must equal this.
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 # Stable lowercase names for the wire identity enums. The strings are the
 # quip_protocol::session maps (backend_name / algorithm_name).

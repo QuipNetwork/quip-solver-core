@@ -88,6 +88,29 @@ pub struct Configure {
     /// opaque per-backend config, passed through verbatim
     #[prost(string, tag = "5")]
     pub backend_toml: ::prost::alloc::string::String,
+    /// Session default for the ends of the beta ladder. It applies to every
+    /// sampled model that carries no range of its own: an IsingProblem without
+    /// beta_range, and each model of an ISING_GENERATE lease. Unset = the solver
+    /// derives a range from each model's coefficients. Protocol version 3: a
+    /// coordinator sends it only in a version 3 session.
+    #[prost(message, optional, tag = "6")]
+    pub beta_range: ::core::option::Option<BetaRange>,
+    /// Session default for the shape of the beta ladder, applied the way
+    /// beta_range is. Unspecified = geometric. BETA_SCHEDULE_LINEAR needs a
+    /// solver that advertises the `linear-schedule` feature. Protocol version 3.
+    #[prost(enumeration = "BetaSchedule", tag = "7")]
+    pub beta_schedule: i32,
+}
+/// Ends of the beta (inverse-temperature) ladder an anneal runs along. Both
+/// values are finite, hot is greater than 0, and cold is at least hot.
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct BetaRange {
+    /// first rung, the high-temperature end
+    #[prost(double, tag = "1")]
+    pub hot: f64,
+    /// last rung, the low-temperature end
+    #[prost(double, tag = "2")]
+    pub cold: f64,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Ready {}
@@ -186,6 +209,18 @@ pub struct IsingProblem {
     /// picks. Ignored when initial_spins is empty.
     #[prost(uint32, tag = "12")]
     pub reversal_pause_us: u32,
+    /// Ends of the beta ladder for this model. It overrides Configure.beta_range.
+    /// Unset = the session default, and with none the solver derives a range
+    /// from the coefficients. Protocol version 3: a coordinator sends it only in
+    /// a version 3 session.
+    #[prost(message, optional, tag = "18")]
+    pub beta_range: ::core::option::Option<BetaRange>,
+    /// Shape of the beta ladder for this model. It overrides
+    /// Configure.beta_schedule. Unspecified = the session default.
+    /// BETA_SCHEDULE_LINEAR needs a solver that advertises the `linear-schedule`
+    /// feature. Protocol version 3.
+    #[prost(enumeration = "BetaSchedule", tag = "19")]
+    pub beta_schedule: i32,
     #[prost(oneof = "ising_problem::Graph", tags = "1, 2")]
     pub graph: ::core::option::Option<ising_problem::Graph>,
 }
@@ -382,7 +417,7 @@ pub struct Capabilities {
     /// initial-spins, streaming
     #[prost(string, repeated, tag = "6")]
     pub features: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// this spec: 2
+    /// this spec: 3
     #[prost(uint32, tag = "7")]
     pub protocol_version: u32,
     /// models kept in flight; 1 = serial
@@ -869,6 +904,38 @@ impl RejectReason {
             "TARGET_MISSING" => Some(Self::TargetMissing),
             "FAMILY_UNSUPPORTED" => Some(Self::FamilyUnsupported),
             "NO_SOLUTION" => Some(Self::NoSolution),
+            _ => None,
+        }
+    }
+}
+/// Shape of the beta ladder between its two ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BetaSchedule {
+    Unspecified = 0,
+    /// log-spaced rungs
+    Geometric = 1,
+    /// evenly spaced rungs
+    Linear = 2,
+}
+impl BetaSchedule {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "BETA_SCHEDULE_UNSPECIFIED",
+            Self::Geometric => "BETA_SCHEDULE_GEOMETRIC",
+            Self::Linear => "BETA_SCHEDULE_LINEAR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "BETA_SCHEDULE_UNSPECIFIED" => Some(Self::Unspecified),
+            "BETA_SCHEDULE_GEOMETRIC" => Some(Self::Geometric),
+            "BETA_SCHEDULE_LINEAR" => Some(Self::Linear),
             _ => None,
         }
     }

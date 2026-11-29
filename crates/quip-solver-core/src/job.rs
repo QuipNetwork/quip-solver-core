@@ -2,16 +2,16 @@
 //! `Result`/`Reject`.
 
 use crate::adapt::adapt_params;
-use crate::backend::BackendIdentity;
+use crate::backend::{BackendIdentity, LINEAR_SCHEDULE_FEATURE};
 use crate::coefficient::Coefficient;
 use crate::families::{FamilyContext, FamilyTable};
 use crate::headroom::Headroom;
-use crate::ising::{IsingGraph, SampleParams, WarmStart};
+use crate::ising::{BetaSchedule, IsingGraph, SampleParams, WarmStart};
 use crate::Sampler;
 use crate::{StreamJob, StreamOutcome, StreamResult};
 use quip_proto::v1::{
-    ising_problem, miner_msg, Fatal, IsingProblem, Job, JobKind, JobRequest, MinerMsg, Reject,
-    RejectReason, Result as JobResult, SamplerMeta, Solution, Status, Topology,
+    ising_problem, miner_msg, BetaRange, Configure, Fatal, IsingProblem, Job, JobKind, JobRequest,
+    MinerMsg, Reject, RejectReason, Result as JobResult, SamplerMeta, Solution, Status, Topology,
 };
 use quip_protocol::family::{reject_reason, CodePhase};
 use quip_protocol::session::ExitCode;
@@ -443,6 +443,72 @@ fn parse_warm_start(
     }))
 }
 
+/// Read a wire [`BetaRange`] as `(hot, cold)`.
+///
+/// `None` for a range no ladder can be built from: an end that is not finite,
+/// a hot end that is not positive, or a cold end below the hot end.
+pub(crate) fn beta_range_ends(range: &BetaRange) -> Option<(f64, f64)> {
+    let BetaRange { hot, cold } = *range;
+    (hot.is_finite() && cold.is_finite() && hot > 0.0 && cold >= hot).then_some((hot, cold))
+}
+
+/// Read a wire schedule kind for this solver. `Ok(None)` when it is
+/// unspecified, and the reason when the value is unknown or the solver cannot
+/// run it.
+///
+/// Linear is refused here for the reason `--solve` refuses it: a binary that
+/// does not read the schedule kind would run geometric and report nothing.
+pub(crate) fn schedule_from_wire(
+    id: &BackendIdentity,
+    value: i32,
+) -> Result<Option<BetaSchedule>, String> {
+    use quip_proto::v1::BetaSchedule as Wire;
+    match Wire::try_from(value) {
+        Ok(Wire::Unspecified) => Ok(None),
+        Ok(Wire::Geometric) => Ok(Some(BetaSchedule::Geometric)),
+        Ok(Wire::Linear) if id.features.contains(&LINEAR_SCHEDULE_FEATURE) => {
+            Ok(Some(BetaSchedule::Linear))
+        }
+        Ok(Wire::Linear) => Err(format!(
+            "BETA_SCHEDULE_LINEAR needs a solver that lists \"{LINEAR_SCHEDULE_FEATURE}\""
+        )),
+        Err(_) => Err(format!("unknown beta schedule value {value}")),
+    }
+}
+
+/// The ladder defaults one `Configure` sets for the session. A job that
+/// carries its own range or schedule overrides the matching field.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct SessionLadder {
+    /// `Configure.beta_range`; `None` leaves the range to each model.
+    pub(crate) beta_range: Option<(f64, f64)>,
+    /// `Configure.beta_schedule`, geometric when unspecified.
+    pub(crate) schedule: BetaSchedule,
+}
+
+impl SessionLadder {
+    /// Read both defaults, or say why this solver cannot run them. The caller
+    /// ends the session on an error: dropping a default would sample every
+    /// model on a ladder the coordinator did not ask for.
+    pub(crate) fn from_configure(id: &BackendIdentity, c: &Configure) -> Result<Self, String> {
+        let beta_range = match c.beta_range.as_ref().map(beta_range_ends) {
+            Some(None) => {
+                return Err("Configure.beta_range is not a usable ladder: both ends \
+                            finite, hot above 0, cold at least hot"
+                    .to_owned())
+            }
+            range => range.flatten(),
+        };
+        let schedule = schedule_from_wire(id, c.beta_schedule)
+            .map_err(|detail| format!("Configure.beta_schedule: {detail}"))?
+            .unwrap_or_default();
+        Ok(Self {
+            beta_range,
+            schedule,
+        })
+    }
+}
+
 /// Read the session loop's `num_sweeps` out of `Configure.backend_toml`.
 ///
 /// The hand-rolled line scan this replaces was wrong in both directions. It
@@ -587,7 +653,8 @@ pub(crate) fn deadline_passed(deadline_ms: u64) -> bool {
 /// job for an accepted revision is checked after every plain-job check (G9).
 #[expect(
     clippy::too_many_arguments,
-    reason = "the session state one job is validated against"
+    clippy::too_many_lines,
+    reason = "the session state one job is validated against, one check after another"
 )]
 pub(crate) fn prepare_job<S: Sampler<C>, C: Coefficient>(
     job: Job,
@@ -596,6 +663,7 @@ pub(crate) fn prepare_job<S: Sampler<C>, C: Coefficient>(
     families: &FamilyTable,
     default_sweeps: usize,
     sweeps_per_beta: Option<usize>,
+    ladder: SessionLadder,
     cache: Option<&TopologyCache>,
     target: Option<&SessionTarget>,
 ) -> Prepared<C> {
@@ -666,6 +734,20 @@ pub(crate) fn prepare_job<S: Sampler<C>, C: Coefficient>(
         Err(reason) => return Prepared::Reject(reject(job_id, reason)),
     };
 
+    // A range no ladder can be built from is malformed.
+    let job_beta_range = match ising.beta_range.as_ref().map(beta_range_ends) {
+        Some(None) => return Prepared::Reject(reject(job_id, RejectReason::Malformed)),
+        range => range.flatten(),
+    };
+
+    let schedule = match schedule_from_wire(id, ising.beta_schedule) {
+        Ok(kind) => kind.unwrap_or(ladder.schedule),
+        Err(detail) => {
+            tracing::debug!("rejecting job as malformed: {detail}");
+            return Prepared::Reject(reject(job_id, RejectReason::Malformed));
+        }
+    };
+
     // No offset is added for an explicit job (FAM-64).
     let family = match check_family::<S, C>(families, &ising, &graph.edges) {
         Ok(family) => family,
@@ -688,6 +770,8 @@ pub(crate) fn prepare_job<S: Sampler<C>, C: Coefficient>(
         num_sweeps: num_sweeps as usize,
         seed,
         sweeps_per_beta: sweeps_per_beta.unwrap_or(1),
+        beta_range: job_beta_range.or(ladder.beta_range),
+        schedule,
         ..Default::default()
     };
     Prepared::Sample {
@@ -915,7 +999,17 @@ mod tests {
         id: &BackendIdentity,
         families: &FamilyTable,
     ) -> Option<i32> {
-        match prepare_job::<S, C>(job, sampler, id, families, 64, None, None, None) {
+        match prepare_job::<S, C>(
+            job,
+            sampler,
+            id,
+            families,
+            64,
+            None,
+            SessionLadder::default(),
+            None,
+            None,
+        ) {
             Prepared::Reject(message) => match message.msg {
                 Some(miner_msg::Msg::Reject(reject)) => Some(reject.reason),
                 _ => panic!("{label}: expected a Reject message"),
@@ -1545,6 +1639,7 @@ mod tests {
             &generic(),
             default_sweeps,
             None,
+            SessionLadder::default(),
             None,
             None,
         )
@@ -1565,6 +1660,7 @@ mod tests {
             &generic(),
             default_sweeps,
             None,
+            SessionLadder::default(),
             None,
             None,
         )
@@ -1621,6 +1717,7 @@ mod tests {
             &generic(),
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         ) else {
@@ -1633,6 +1730,7 @@ mod tests {
             &generic(),
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         ) else {
@@ -1640,6 +1738,212 @@ mod tests {
         };
 
         assert_ne!(job1.params.seed, job2.params.seed);
+    }
+
+    /// Each row is the range on the job and the session default from
+    /// `Configure`, against the range the sampler gets or the reject reason.
+    #[test]
+    fn beta_range_resolves_job_then_session_then_solver() {
+        let range = |hot, cold| Some(BetaRange { hot, cold });
+        let session = Some((0.5, 4.0));
+        let malformed = Err(RejectReason::Malformed as i32);
+        let rows = [
+            ("nothing set", None, None, Ok(None)),
+            ("session default", None, session, Ok(session)),
+            (
+                "job overrides the session",
+                range(0.25, 8.0),
+                session,
+                Ok(Some((0.25, 8.0))),
+            ),
+            ("job alone", range(0.25, 8.0), None, Ok(Some((0.25, 8.0)))),
+            ("one rung", range(2.0, 2.0), None, Ok(Some((2.0, 2.0)))),
+            ("cold below hot", range(8.0, 0.25), None, malformed),
+            ("zero hot", range(0.0, 1.0), None, malformed),
+            ("negative hot", range(-1.0, 1.0), None, malformed),
+            ("unset ends", range(0.0, 0.0), None, malformed),
+            ("infinite cold", range(1.0, f64::INFINITY), None, malformed),
+            ("NaN hot", range(f64::NAN, 1.0), None, malformed),
+            ("NaN cold", range(1.0, f64::NAN), None, malformed),
+        ];
+        for (label, on_job, session, want) in rows {
+            let ladder = SessionLadder {
+                beta_range: session,
+                ..Default::default()
+            };
+            let got = prepared_ladder(&[], ladder, |ising| ising.beta_range = on_job)
+                .map(|params| params.beta_range);
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    /// `edges_job` after `edit`, prepared for a solver with `features` under
+    /// the session `ladder`: the params the sampler gets, or the reject reason.
+    fn prepared_ladder(
+        features: &'static [&'static str],
+        ladder: SessionLadder,
+        edit: impl FnOnce(&mut IsingProblem),
+    ) -> Result<SampleParams, i32> {
+        let id = BackendIdentity {
+            features,
+            ..identity("sa")
+        };
+        let mut job = edges_job(1);
+        if let Some(ising) = job.ising.as_mut() {
+            edit(ising);
+        }
+        match prepare_job(
+            job,
+            &StubSampler,
+            &id,
+            &generic(),
+            64,
+            None,
+            ladder,
+            None,
+            None,
+        ) {
+            Prepared::Sample { job, .. } => Ok(job.params),
+            Prepared::Reject(MinerMsg {
+                msg: Some(miner_msg::Msg::Reject(r)),
+            }) => Err(r.reason),
+            // A reject with no Reject payload; no reason code can match -1.
+            Prepared::Reject(_) => Err(-1),
+        }
+    }
+
+    /// Each row is the schedule on the job, the session default from
+    /// `Configure`, and whether the solver lists `linear-schedule`, against the
+    /// schedule the sampler gets or the reject reason.
+    #[test]
+    fn schedule_resolves_job_then_session_then_geometric() {
+        use quip_proto::v1::BetaSchedule as Wire;
+        use BetaSchedule::{Geometric, Linear};
+        let malformed = Err(RejectReason::Malformed as i32);
+        let rows = [
+            (
+                "nothing set",
+                true,
+                Wire::Unspecified as i32,
+                Geometric,
+                Ok(Geometric),
+            ),
+            (
+                "session default",
+                true,
+                Wire::Unspecified as i32,
+                Linear,
+                Ok(Linear),
+            ),
+            (
+                "job overrides the session",
+                true,
+                Wire::Geometric as i32,
+                Linear,
+                Ok(Geometric),
+            ),
+            (
+                "job alone",
+                true,
+                Wire::Linear as i32,
+                Geometric,
+                Ok(Linear),
+            ),
+            // Geometric needs no feature.
+            (
+                "geometric, unlisted",
+                false,
+                Wire::Geometric as i32,
+                Geometric,
+                Ok(Geometric),
+            ),
+            // A solver that cannot run linear refuses it, as `--solve` does.
+            (
+                "linear, unlisted",
+                false,
+                Wire::Linear as i32,
+                Geometric,
+                malformed,
+            ),
+            ("unknown value", true, 3, Geometric, malformed),
+        ];
+        for (label, listed, on_job, session, want) in rows {
+            let features: &'static [&'static str] = if listed {
+                &[LINEAR_SCHEDULE_FEATURE]
+            } else {
+                &[]
+            };
+            let ladder = SessionLadder {
+                schedule: session,
+                ..Default::default()
+            };
+            let got = prepared_ladder(features, ladder, |ising| ising.beta_schedule = on_job)
+                .map(|params| params.schedule);
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    /// `Configure` sets both defaults, and a default this solver cannot run is
+    /// an error for the session, not a value to drop.
+    #[test]
+    fn session_ladder_reads_configure_or_says_why_not() {
+        use quip_proto::v1::BetaSchedule as Wire;
+        let configure = |range: Option<(f64, f64)>, schedule: i32| Configure {
+            beta_range: range.map(|(hot, cold)| BetaRange { hot, cold }),
+            beta_schedule: schedule,
+            ..Default::default()
+        };
+        let linear = BackendIdentity {
+            features: &[LINEAR_SCHEDULE_FEATURE],
+            ..identity("sa")
+        };
+        let plain = identity("sa");
+        let ok = |beta_range, schedule| {
+            Some(SessionLadder {
+                beta_range,
+                schedule,
+            })
+        };
+        let rows = [
+            (
+                "empty",
+                &plain,
+                configure(None, 0),
+                ok(None, BetaSchedule::Geometric),
+            ),
+            (
+                "both set",
+                &linear,
+                configure(Some((0.5, 4.0)), Wire::Linear as i32),
+                ok(Some((0.5, 4.0)), BetaSchedule::Linear),
+            ),
+            (
+                "range, explicit geometric",
+                &plain,
+                configure(Some((0.5, 4.0)), Wire::Geometric as i32),
+                ok(Some((0.5, 4.0)), BetaSchedule::Geometric),
+            ),
+            (
+                "cold below hot",
+                &linear,
+                configure(Some((4.0, 0.5)), 0),
+                None,
+            ),
+            (
+                "linear, unlisted",
+                &plain,
+                configure(None, Wire::Linear as i32),
+                None,
+            ),
+            ("unknown schedule", &linear, configure(None, 3), None),
+        ];
+        for (label, id, configure, want) in rows {
+            assert_eq!(
+                SessionLadder::from_configure(id, &configure).ok(),
+                want,
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -1655,6 +1959,7 @@ mod tests {
             &generic(),
             64,
             Some(3),
+            SessionLadder::default(),
             None,
             None,
         ) else {
@@ -1670,6 +1975,7 @@ mod tests {
             &generic(),
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         ) else {
@@ -1701,6 +2007,7 @@ mod tests {
                 &generic(),
                 64,
                 None,
+                SessionLadder::default(),
                 None,
                 None,
             ) else {
@@ -1796,6 +2103,7 @@ mod tests {
             &generic(),
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         ) {
@@ -2226,6 +2534,7 @@ mod tests {
             &accepted(),
             64,
             None,
+            SessionLadder::default(),
             Some(&cache),
             None,
         ) {
@@ -2291,6 +2600,7 @@ mod tests {
             &table,
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         ));
@@ -2302,6 +2612,7 @@ mod tests {
             &table,
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         ))
@@ -2326,6 +2637,7 @@ mod tests {
             &accepted(),
             64,
             None,
+            SessionLadder::default(),
             None,
             None,
         );

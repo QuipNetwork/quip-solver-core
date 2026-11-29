@@ -489,6 +489,6 @@ fn family_wire_vectors_cross_the_wire() {
 }
 
 #[test]
-fn protocol_version_stays_two() {
-    assert_eq!(quip_protocol::session::PROTOCOL_VERSION, 2);
+fn protocol_version_is_three() {
+    assert_eq!(quip_protocol::session::PROTOCOL_VERSION, 3);
 }

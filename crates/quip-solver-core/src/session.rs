@@ -10,8 +10,8 @@ use crate::coefficient::Coefficient;
 use crate::display::{energy_units, format_duration_ms};
 use crate::families::{DeclarationError, FamilyTable};
 use crate::job::{
-    finalize_result, miner, num_sweeps_from_toml, prepare_job, status_msg, Prepared, SessionTarget,
-    TopologyCache, DEFAULT_NUM_SWEEPS,
+    finalize_result, miner, num_sweeps_from_toml, prepare_job, status_msg, Prepared, SessionLadder,
+    SessionTarget, TopologyCache, DEFAULT_NUM_SWEEPS,
 };
 use crate::lease::{self, Expander, LeaseLink};
 use crate::pipeline::{pending_id, send_control, Control, JobSender, PendingJob, PendingParams};
@@ -1077,6 +1077,8 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
 
     let mut grace_ms: u64 = 5000;
     let mut num_sweeps = DEFAULT_NUM_SWEEPS;
+    // Ladder defaults from `Configure`; the solver's own until one arrives.
+    let mut ladder = SessionLadder::default();
     let mut topology: Option<TopologyCache> = None;
     let (target_tx, target_rx) = watch::channel::<Option<SessionTarget>>(None);
     let mut lease_topology = None;
@@ -1278,6 +1280,24 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
                     // Hand the verbatim config subsection to the backend to
                     // parse against its own schema (overrides CLI, warns on
                     // unknown fields / overrides) before mining starts.
+                    // Checked before anything is applied. Dropping a default
+                    // this solver cannot run would sample every model on a
+                    // ladder the coordinator did not ask for.
+                    ladder = match SessionLadder::from_configure(id, &c) {
+                        Ok(ladder) => ladder,
+                        Err(detail) => {
+                            if ctrl_tx
+                                .send(fatal_msg(ExitCode::ConfigInvalid, detail.clone()).into())
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            protocol_failure =
+                                Some(SessionExit::new(ExitCode::ConfigInvalid, detail));
+                            break;
+                        }
+                    };
                     sampler.apply_config(&c.backend_toml);
                     num_sweeps = num_sweeps_from_toml(&c.backend_toml);
                     let config = SessionConfig::from_configure(miner_id.into(), &c);
@@ -1388,6 +1408,7 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
                                 sampler.max_reads(),
                                 num_sweeps,
                                 sweeps_per_beta,
+                                ladder,
                                 Arc::clone(&aborted),
                                 Arc::clone(&jobs_done),
                             )
@@ -1515,6 +1536,7 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
                         families,
                         num_sweeps,
                         sweeps_per_beta,
+                        ladder,
                         topology.as_ref(),
                         target.as_ref(),
                     ) {
@@ -2216,7 +2238,7 @@ mod tests {
         let coordinator = async move {
             let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
             send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
-                protocol_version: 2,
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
             }))
             .await
             .unwrap();
@@ -2294,9 +2316,9 @@ mod tests {
                 "late local winner reached coordinator"
             );
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(session, coordinator)
-        })
+        }))
         .await
         .unwrap();
         result.unwrap();
@@ -2395,7 +2417,7 @@ mod tests {
         let coordinator = async move {
             let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
             send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
-                protocol_version: 2,
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
             }))
             .await
             .unwrap();
@@ -2458,9 +2480,9 @@ mod tests {
             .unwrap();
             in_flight
         };
-        let (result, in_flight) = tokio::time::timeout(Duration::from_secs(10), async {
+        let (result, in_flight) = Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(session, coordinator)
-        })
+        }))
         .await
         .unwrap();
         result.unwrap();
@@ -2496,7 +2518,7 @@ mod tests {
         let coordinator = async move {
             let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
             send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
-                protocol_version: 2,
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
             }))
             .await
             .unwrap();
@@ -2611,6 +2633,190 @@ mod tests {
         assert!(status, "the session answers Ping after the exchange");
     }
 
+    /// Records the ladder each model is sampled with, keyed by `num_reads`
+    /// because `sample` does not see the job id.
+    struct RangeRecorder(StdMutex<Vec<SeenRange>>);
+    /// `num_reads`, the range, and the schedule of one `sample` call.
+    type SeenRange = (usize, Option<(f64, f64)>, crate::BetaSchedule);
+    impl Sampler<crate::coefficient::Milli> for RangeRecorder {
+        fn sample(
+            &self,
+            _: &crate::IsingGraph<crate::coefficient::Milli>,
+            params: &crate::SampleParams,
+        ) -> Result<Vec<crate::SamplerResult>, crate::SampleError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((params.num_reads, params.beta_range, params.schedule));
+            Ok(Vec::new())
+        }
+    }
+
+    /// A one-node plain job with `num_reads` reads, an optional range, and a
+    /// schedule that may be unspecified.
+    fn ranged_job(
+        num_reads: u32,
+        beta_range: Option<(f64, f64)>,
+        schedule: quip_proto::v1::BetaSchedule,
+    ) -> coord_msg::Msg {
+        coord_msg::Msg::Job(quip_proto::v1::Job {
+            job_id: vec![u8::try_from(num_reads).unwrap()],
+            kind: JobKind::IsingSample as i32,
+            ising: Some(quip_proto::v1::IsingProblem {
+                encoding: CoefficientEncoding::I32 as i32,
+                scale: 1000,
+                h: quip_protocol::wire::encode_i32_le(&[1000]),
+                num_reads,
+                beta_range: beta_range.map(|(hot, cold)| quip_proto::v1::BetaRange { hot, cold }),
+                beta_schedule: schedule as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    /// Both ways to set the ladder, through a whole session: `Configure` sets
+    /// it for the stream, and a job that carries its own overrides that.
+    #[tokio::test]
+    async fn the_configured_ladder_applies_until_a_job_carries_its_own() {
+        use quip_proto::v1::BetaSchedule as Wire;
+        let sampler = Arc::new(RangeRecorder(StdMutex::new(Vec::new())));
+        let (input, incoming) = mpsc::channel(8);
+        let (out, mut replies) = mpsc::channel(8);
+        let identity = BackendIdentity {
+            features: &[crate::LINEAR_SCHEDULE_FEATURE],
+            adapt: crate::adapt::AdaptBounds {
+                max_reads: 2,
+                ..test_identity().adapt
+            },
+            ..test_identity()
+        };
+        let families = generic_table();
+        let mut shutdown_deadline = None;
+        let session = run_connected_session(
+            ReceiverStream::new(incoming),
+            out,
+            "test",
+            &identity,
+            &families,
+            Arc::clone(&sampler),
+            None,
+            None,
+            &mut shutdown_deadline,
+        );
+        let coordinator = async move {
+            let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
+            send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
+            }))
+            .await
+            .unwrap();
+            send(coord_msg::Msg::Configure(quip_proto::v1::Configure {
+                beta_range: Some(quip_proto::v1::BetaRange {
+                    hot: 0.5,
+                    cold: 4.0,
+                }),
+                beta_schedule: Wire::Linear as i32,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            send(ranged_job(1, None, Wire::Unspecified)).await.unwrap();
+            send(ranged_job(2, Some((0.25, 8.0)), Wire::Geometric))
+                .await
+                .unwrap();
+            let mut results = 0;
+            while results < 2 {
+                if let Some(miner_msg::Msg::Result(_)) = replies.recv().await.unwrap().msg {
+                    results += 1;
+                }
+            }
+            send(coord_msg::Msg::Shutdown(quip_proto::v1::Shutdown {
+                grace_ms: 200,
+            }))
+            .await
+            .unwrap();
+            // Keep the reply channel open until the session has shut down.
+            while replies.recv().await.is_some() {}
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session, coordinator)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        let mut seen = sampler.0.lock().unwrap().clone();
+        seen.sort_by_key(|(num_reads, ..)| *num_reads);
+        assert_eq!(
+            seen,
+            vec![
+                (1, Some((0.5, 4.0)), crate::BetaSchedule::Linear),
+                (2, Some((0.25, 8.0)), crate::BetaSchedule::Geometric)
+            ]
+        );
+    }
+
+    /// A `Configure` ladder this solver cannot run ends the session with a
+    /// reason. Dropping it would sample every model on a ladder nobody chose.
+    /// The solver here does not list `linear-schedule`.
+    #[tokio::test]
+    async fn an_unusable_configured_ladder_is_fatal_config_invalid() {
+        let sampler = Arc::new(RangeRecorder(StdMutex::new(Vec::new())));
+        let (input, incoming) = mpsc::channel(8);
+        let (out, mut replies) = mpsc::channel(8);
+        let identity = test_identity();
+        let families = generic_table();
+        let mut shutdown_deadline = None;
+        let session = run_connected_session(
+            ReceiverStream::new(incoming),
+            out,
+            "test",
+            &identity,
+            &families,
+            sampler,
+            None,
+            None,
+            &mut shutdown_deadline,
+        );
+        let coordinator = async move {
+            let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
+            send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
+            }))
+            .await
+            .unwrap();
+            send(coord_msg::Msg::Configure(quip_proto::v1::Configure {
+                beta_schedule: quip_proto::v1::BetaSchedule::Linear as i32,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+            let mut fatal = None;
+            while let Some(msg) = replies.recv().await {
+                match msg.msg {
+                    Some(miner_msg::Msg::Fatal(f)) => fatal = Some(f),
+                    Some(miner_msg::Msg::Ready(_)) => panic!("Ready after a bad Configure"),
+                    _ => {}
+                }
+            }
+            drop(input);
+            fatal
+        };
+        let (result, fatal) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session, coordinator)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            fatal.expect("the session explains itself").exit_code,
+            ExitCode::ConfigInvalid as u32
+        );
+        assert_eq!(
+            map_err_to_exit(result.unwrap_err(), "test"),
+            ExitCode::ConfigInvalid
+        );
+    }
+
     struct Sampled(StdMutex<Option<tokio::sync::oneshot::Sender<()>>>);
     impl Sampler<crate::coefficient::Milli> for Sampled {
         fn sample(
@@ -2651,7 +2857,7 @@ mod tests {
         let coordinator = async move {
             let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
             send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
-                protocol_version: 2,
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
             }))
             .await
             .unwrap();
@@ -2854,7 +3060,7 @@ mod tests {
         });
         assert_eq!(
             hex,
-            "1a020103206428c801320973747265616d696e6738024001520201065a020102600768019201150a10717569702f636861726765642d6963651201019201180a13717569702f646566656374732d7374617469631201019201150a10717569702f666c6f772d7374617469631201019201140a0f717569702f6963652d6669656c64731201019201130a0e717569702f6963652d676c61737312010192011a0a15717569702f706f6c617269746f6e2d73746174696312010192011b0a16717569702f747769737465642d6963652d64696d657212010192011f0a1a717569702f74776f2d636f6d6d6f646974792d726f7574696e67120101"
+            "1a020103206428c801320973747265616d696e6738034001520201065a020102600768019201150a10717569702f636861726765642d6963651201019201180a13717569702f646566656374732d7374617469631201019201150a10717569702f666c6f772d7374617469631201019201140a0f717569702f6963652d6669656c64731201019201130a0e717569702f6963652d676c61737312010192011a0a15717569702f706f6c617269746f6e2d73746174696312010192011b0a16717569702f747769737465642d6963652d64696d657212010192011f0a1a717569702f74776f2d636f6d6d6f646974792d726f7574696e67120101"
         );
     }
 
@@ -3446,6 +3652,7 @@ mod tests {
                 &Declaration::GENERIC.validate()?,
                 1,
                 None,
+                SessionLadder::default(),
                 None,
                 None,
             )
@@ -4171,7 +4378,7 @@ mod tests {
             let coordinator = async move {
                 let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
                 send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
-                    protocol_version: 2,
+                    protocol_version: quip_protocol::session::PROTOCOL_VERSION,
                 }))
                 .await
                 .unwrap();
@@ -4406,7 +4613,7 @@ mod tests {
             let coordinator = async move {
                 let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
                 send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
-                    protocol_version: 2,
+                    protocol_version: quip_protocol::session::PROTOCOL_VERSION,
                 }))
                 .await
                 .unwrap();

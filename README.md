@@ -9,11 +9,13 @@ The Python wheel and npm package carry consensus primitives and generated gRPC s
 Python and TypeScript solvers provide their own session loops.
 
 The full contract is in [SPEC.md](SPEC.md).
-[CHANGELOG.md](CHANGELOG.md) lists the 0.0.17 changes.
+[CHANGELOG.md](CHANGELOG.md) lists the 0.0.18-rc1 changes.
 [MIGRATING.md](MIGRATING.md) covers solver API changes.
-Releases from `0.0.2-rc3` require protocol version 2.
-Update the coordinator and solvers together using the
-[coordinator upgrade guide](docs/coordinator-upgrade-v2.md).
+Releases from `0.0.2-rc3` to `0.0.17` use protocol version 2.
+The [version 2 upgrade guide](docs/coordinator-upgrade-v2.md) lists those wire changes.
+Releases from `0.0.18-rc1` use protocol version 3, which adds the beta ladder fields.
+A coordinator supports both versions, and the
+[version 3 upgrade guide](docs/coordinator-upgrade-v3.md) gives the rules.
 The [family release](docs/family-release.md) lists the families, the package versions, and the upgrade order of the release.
 The [miner hardware guide](docs/miner-side-generation.md) describes how a GPU or other device draws lease problems.
 The [topology file format](docs/topology-format.md) defines the `.bin.gz` files that hold the family vectors topologies.
@@ -40,10 +42,10 @@ artifact, because a C consumer wants the compiled object and the header.
 
 ```toml
 [dependencies]
-quip-solver-core = "0.0.17"
+quip-solver-core = "0.0.18-rc1"
 
 [dev-dependencies]
-quip-solver-conformance = "0.0.17"
+quip-solver-conformance = "0.0.18-rc1"
 ```
 
 One dependency is enough. `quip-solver-core` re-exports `quip_proto` and

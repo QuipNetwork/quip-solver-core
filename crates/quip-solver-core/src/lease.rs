@@ -517,6 +517,7 @@ pub(crate) fn prepare(
     max_reads: u32,
     default_sweeps: usize,
     sweeps_per_beta: Option<usize>,
+    ladder: crate::job::SessionLadder,
     aborted: Arc<AtomicBool>,
     jobs_done: Arc<AtomicU64>,
 ) -> Result<(Arc<LeaseState>, SampleParams), RejectReason> {
@@ -613,6 +614,9 @@ pub(crate) fn prepare(
             num_reads: num_reads as usize,
             num_sweeps: num_sweeps as usize,
             sweeps_per_beta: sweeps_per_beta.unwrap_or(1),
+            // A lease carries no model, so no range or schedule of its own.
+            beta_range: ladder.beta_range,
+            schedule: ladder.schedule,
             ..Default::default()
         },
     ))
@@ -1818,6 +1822,7 @@ mod family_tests {
             max_reads,
             64,
             None,
+            crate::job::SessionLadder::default(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicU64::new(0)),
         )
@@ -2093,6 +2098,35 @@ mod family_tests {
                 degree: 4
             }
         );
+    }
+
+    /// A lease has no model on the wire, so the `Configure` defaults are the
+    /// only ladder it can carry.
+    #[test]
+    fn a_lease_samples_on_the_session_ladder() {
+        let families = table();
+        let cache = Arc::new(LeaseTopology::new(&sparse(), &families));
+        let job = family_job(&UNIFORM_V1, &P_SPEC);
+        let ladder = crate::job::SessionLadder {
+            beta_range: Some((0.5, 4.0)),
+            schedule: crate::BetaSchedule::Linear,
+        };
+        let (_, params) = prepare(
+            &job,
+            Some(&cache),
+            Some(&TARGET),
+            &identity(),
+            &families,
+            512,
+            64,
+            None,
+            ladder,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .expect("admitted");
+        assert_eq!(params.beta_range, Some((0.5, 4.0)));
+        assert_eq!(params.schedule, crate::BetaSchedule::Linear);
     }
 
     #[test]
