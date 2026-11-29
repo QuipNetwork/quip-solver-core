@@ -43,7 +43,7 @@ import {
 const BACKEND = "mock-typescript";
 const MAX_NODES = 100_000;
 const MAX_EDGES = 1_000_000;
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 // Stable CLI identity names from quip_protocol::session.
 const BACKEND_NAMES = {
   [Backend.BACKEND_UNSPECIFIED]: "unspecified",

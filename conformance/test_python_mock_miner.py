@@ -193,7 +193,7 @@ async def test_welcome_and_query_replies():
     kinds = [msg.WhichOneof("msg") for msg in call.written]
     assert kinds == ["capabilities", "status"]
     caps = call.written[0].capabilities
-    assert caps.protocol_version == 2
+    assert caps.protocol_version == 3
     assert caps.backend == miner_pb2.BACKEND_MOCK
     assert caps.algorithm == miner_pb2.ALGORITHM_SA
     assert list(caps.encodings) == [miner_pb2.COEFFICIENT_ENCODING_I32]
@@ -281,7 +281,7 @@ def test_capabilities_flag_prints_lowercase_identity_names():
         "supportedKinds": ["ISING_SAMPLE"],
         "maxNodes": 100_000,
         "maxEdges": 1_000_000,
-        "protocolVersion": 2,
+        "protocolVersion": 3,
         "streamWidth": 1,
         "encodings": ["COEFFICIENT_ENCODING_I32"],
         "backend": "mock",

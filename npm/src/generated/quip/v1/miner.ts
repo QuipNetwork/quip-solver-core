@@ -549,6 +549,48 @@ export function rejectReasonToJSON(object: RejectReason): string {
   }
 }
 
+/** Shape of the beta ladder between its two ends. */
+export enum BetaSchedule {
+  BETA_SCHEDULE_UNSPECIFIED = 0,
+  /** BETA_SCHEDULE_GEOMETRIC - log-spaced rungs */
+  BETA_SCHEDULE_GEOMETRIC = 1,
+  /** BETA_SCHEDULE_LINEAR - evenly spaced rungs */
+  BETA_SCHEDULE_LINEAR = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function betaScheduleFromJSON(object: any): BetaSchedule {
+  switch (object) {
+    case 0:
+    case "BETA_SCHEDULE_UNSPECIFIED":
+      return BetaSchedule.BETA_SCHEDULE_UNSPECIFIED;
+    case 1:
+    case "BETA_SCHEDULE_GEOMETRIC":
+      return BetaSchedule.BETA_SCHEDULE_GEOMETRIC;
+    case 2:
+    case "BETA_SCHEDULE_LINEAR":
+      return BetaSchedule.BETA_SCHEDULE_LINEAR;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return BetaSchedule.UNRECOGNIZED;
+  }
+}
+
+export function betaScheduleToJSON(object: BetaSchedule): string {
+  switch (object) {
+    case BetaSchedule.BETA_SCHEDULE_UNSPECIFIED:
+      return "BETA_SCHEDULE_UNSPECIFIED";
+    case BetaSchedule.BETA_SCHEDULE_GEOMETRIC:
+      return "BETA_SCHEDULE_GEOMETRIC";
+    case BetaSchedule.BETA_SCHEDULE_LINEAR:
+      return "BETA_SCHEDULE_LINEAR";
+    case BetaSchedule.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** Scalar type of one `--solve` option value. */
 export enum OptionType {
   OPTION_TYPE_UNSPECIFIED = 0,
@@ -694,6 +736,33 @@ export interface Configure {
   reconnectWindowS: number;
   /** opaque per-backend config, passed through verbatim */
   backendToml: string;
+  /**
+   * Session default for the ends of the beta ladder. It applies to every
+   * sampled model that carries no range of its own: an IsingProblem without
+   * beta_range, and each model of an ISING_GENERATE lease. Unset = the solver
+   * derives a range from each model's coefficients. Protocol version 3: a
+   * coordinator sends it only in a version 3 session.
+   */
+  betaRange:
+    | BetaRange
+    | undefined;
+  /**
+   * Session default for the shape of the beta ladder, applied the way
+   * beta_range is. Unspecified = geometric. BETA_SCHEDULE_LINEAR needs a
+   * solver that advertises the `linear-schedule` feature. Protocol version 3.
+   */
+  betaSchedule: BetaSchedule;
+}
+
+/**
+ * Ends of the beta (inverse-temperature) ladder an anneal runs along. Both
+ * values are finite, hot is greater than 0, and cold is at least hot.
+ */
+export interface BetaRange {
+  /** first rung, the high-temperature end */
+  hot: number;
+  /** last rung, the low-temperature end */
+  cold: number;
 }
 
 export interface Ready {
@@ -790,6 +859,22 @@ export interface IsingProblem {
    * picks. Ignored when initial_spins is empty.
    */
   reversalPauseUs: number;
+  /**
+   * Ends of the beta ladder for this model. It overrides Configure.beta_range.
+   * Unset = the session default, and with none the solver derives a range
+   * from the coefficients. Protocol version 3: a coordinator sends it only in
+   * a version 3 session.
+   */
+  betaRange:
+    | BetaRange
+    | undefined;
+  /**
+   * Shape of the beta ladder for this model. It overrides
+   * Configure.beta_schedule. Unspecified = the session default.
+   * BETA_SCHEDULE_LINEAR needs a solver that advertises the `linear-schedule`
+   * feature. Protocol version 3.
+   */
+  betaSchedule: BetaSchedule;
 }
 
 /**
@@ -955,7 +1040,7 @@ export interface Capabilities {
   maxEdges: number;
   /** initial-spins, streaming */
   features: string[];
-  /** this spec: 2 */
+  /** this spec: 3 */
   protocolVersion: number;
   /** models kept in flight; 1 = serial */
   streamWidth: number;
@@ -1735,7 +1820,15 @@ export const Welcome: MessageFns<Welcome> = {
 };
 
 function createBaseConfigure(): Configure {
-  return { queueDepth: 0, idleTimeoutS: 0, heartbeatS: 0, reconnectWindowS: 0, backendToml: "" };
+  return {
+    queueDepth: 0,
+    idleTimeoutS: 0,
+    heartbeatS: 0,
+    reconnectWindowS: 0,
+    backendToml: "",
+    betaRange: undefined,
+    betaSchedule: 0,
+  };
 }
 
 export const Configure: MessageFns<Configure> = {
@@ -1754,6 +1847,12 @@ export const Configure: MessageFns<Configure> = {
     }
     if (message.backendToml !== "") {
       writer.uint32(42).string(message.backendToml);
+    }
+    if (message.betaRange !== undefined) {
+      BetaRange.encode(message.betaRange, writer.uint32(50).fork()).join();
+    }
+    if (message.betaSchedule !== 0) {
+      writer.uint32(56).int32(message.betaSchedule);
     }
     return writer;
   },
@@ -1805,6 +1904,22 @@ export const Configure: MessageFns<Configure> = {
           message.backendToml = reader.string();
           continue;
         }
+        case 6: {
+          if (tag !== 50) {
+            break;
+          }
+
+          message.betaRange = BetaRange.decode(reader, reader.uint32());
+          continue;
+        }
+        case 7: {
+          if (tag !== 56) {
+            break;
+          }
+
+          message.betaSchedule = reader.int32() as any;
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -1841,6 +1956,16 @@ export const Configure: MessageFns<Configure> = {
         : isSet(object.backend_toml)
         ? globalThis.String(object.backend_toml)
         : "",
+      betaRange: isSet(object.betaRange)
+        ? BetaRange.fromJSON(object.betaRange)
+        : isSet(object.beta_range)
+        ? BetaRange.fromJSON(object.beta_range)
+        : undefined,
+      betaSchedule: isSet(object.betaSchedule)
+        ? betaScheduleFromJSON(object.betaSchedule)
+        : isSet(object.beta_schedule)
+        ? betaScheduleFromJSON(object.beta_schedule)
+        : 0,
     };
   },
 
@@ -1861,6 +1986,12 @@ export const Configure: MessageFns<Configure> = {
     if (message.backendToml !== "") {
       obj.backendToml = message.backendToml;
     }
+    if (message.betaRange !== undefined) {
+      obj.betaRange = BetaRange.toJSON(message.betaRange);
+    }
+    if (message.betaSchedule !== 0) {
+      obj.betaSchedule = betaScheduleToJSON(message.betaSchedule);
+    }
     return obj;
   },
 
@@ -1874,6 +2005,86 @@ export const Configure: MessageFns<Configure> = {
     message.heartbeatS = object.heartbeatS ?? 0;
     message.reconnectWindowS = object.reconnectWindowS ?? 0;
     message.backendToml = object.backendToml ?? "";
+    message.betaRange = (object.betaRange !== undefined && object.betaRange !== null)
+      ? BetaRange.fromPartial(object.betaRange)
+      : undefined;
+    message.betaSchedule = object.betaSchedule ?? 0;
+    return message;
+  },
+};
+
+function createBaseBetaRange(): BetaRange {
+  return { hot: 0, cold: 0 };
+}
+
+export const BetaRange: MessageFns<BetaRange> = {
+  encode(message: BetaRange, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.hot !== 0) {
+      writer.uint32(9).double(message.hot);
+    }
+    if (message.cold !== 0) {
+      writer.uint32(17).double(message.cold);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): BetaRange {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const end = length === undefined ? reader.len : reader.pos + length;
+    const message = createBaseBetaRange();
+    while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+        case 1: {
+          if (tag !== 9) {
+            break;
+          }
+
+          message.hot = reader.double();
+          continue;
+        }
+        case 2: {
+          if (tag !== 17) {
+            break;
+          }
+
+          message.cold = reader.double();
+          continue;
+        }
+      }
+      if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+      reader.skip(tag & 7);
+    }
+    return message;
+  },
+
+  fromJSON(object: any): BetaRange {
+    return {
+      hot: isSet(object.hot) ? globalThis.Number(object.hot) : 0,
+      cold: isSet(object.cold) ? globalThis.Number(object.cold) : 0,
+    };
+  },
+
+  toJSON(message: BetaRange): unknown {
+    const obj: any = {};
+    if (message.hot !== 0) {
+      obj.hot = message.hot;
+    }
+    if (message.cold !== 0) {
+      obj.cold = message.cold;
+    }
+    return obj;
+  },
+
+  create(base?: DeepPartial<BetaRange>): BetaRange {
+    return BetaRange.fromPartial(base ?? {});
+  },
+  fromPartial(object: DeepPartial<BetaRange>): BetaRange {
+    const message = createBaseBetaRange();
+    message.hot = object.hot ?? 0;
+    message.cold = object.cold ?? 0;
     return message;
   },
 };
@@ -2404,6 +2615,8 @@ function createBaseIsingProblem(): IsingProblem {
     startBetaMilli: 0,
     reversalSMilli: 0,
     reversalPauseUs: 0,
+    betaRange: undefined,
+    betaSchedule: 0,
   };
 }
 
@@ -2450,6 +2663,12 @@ export const IsingProblem: MessageFns<IsingProblem> = {
     }
     if (message.reversalPauseUs !== 0) {
       writer.uint32(96).uint32(message.reversalPauseUs);
+    }
+    if (message.betaRange !== undefined) {
+      BetaRange.encode(message.betaRange, writer.uint32(146).fork()).join();
+    }
+    if (message.betaSchedule !== 0) {
+      writer.uint32(152).int32(message.betaSchedule);
     }
     return writer;
   },
@@ -2573,6 +2792,22 @@ export const IsingProblem: MessageFns<IsingProblem> = {
           message.reversalPauseUs = reader.uint32();
           continue;
         }
+        case 18: {
+          if (tag !== 146) {
+            break;
+          }
+
+          message.betaRange = BetaRange.decode(reader, reader.uint32());
+          continue;
+        }
+        case 19: {
+          if (tag !== 152) {
+            break;
+          }
+
+          message.betaSchedule = reader.int32() as any;
+          continue;
+        }
       }
       if ((tag & 7) === 4 || tag === 0) {
         break;
@@ -2630,6 +2865,16 @@ export const IsingProblem: MessageFns<IsingProblem> = {
         : isSet(object.reversal_pause_us)
         ? globalThis.Number(object.reversal_pause_us)
         : 0,
+      betaRange: isSet(object.betaRange)
+        ? BetaRange.fromJSON(object.betaRange)
+        : isSet(object.beta_range)
+        ? BetaRange.fromJSON(object.beta_range)
+        : undefined,
+      betaSchedule: isSet(object.betaSchedule)
+        ? betaScheduleFromJSON(object.betaSchedule)
+        : isSet(object.beta_schedule)
+        ? betaScheduleFromJSON(object.beta_schedule)
+        : 0,
     };
   },
 
@@ -2677,6 +2922,12 @@ export const IsingProblem: MessageFns<IsingProblem> = {
     if (message.reversalPauseUs !== 0) {
       obj.reversalPauseUs = Math.round(message.reversalPauseUs);
     }
+    if (message.betaRange !== undefined) {
+      obj.betaRange = BetaRange.toJSON(message.betaRange);
+    }
+    if (message.betaSchedule !== 0) {
+      obj.betaSchedule = betaScheduleToJSON(message.betaSchedule);
+    }
     return obj;
   },
 
@@ -2703,6 +2954,10 @@ export const IsingProblem: MessageFns<IsingProblem> = {
     message.startBetaMilli = object.startBetaMilli ?? 0;
     message.reversalSMilli = object.reversalSMilli ?? 0;
     message.reversalPauseUs = object.reversalPauseUs ?? 0;
+    message.betaRange = (object.betaRange !== undefined && object.betaRange !== null)
+      ? BetaRange.fromPartial(object.betaRange)
+      : undefined;
+    message.betaSchedule = object.betaSchedule ?? 0;
     return message;
   },
 };

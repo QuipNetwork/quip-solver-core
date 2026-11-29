@@ -579,7 +579,8 @@ Existing tags and enum values must keep their numbers and meanings.
 Reserved numbers and names must stay reserved.
 The package stays `quip.v1`.
 
-**FAM-45.** The session `protocol_version` stays 2 in `Welcome` and `Capabilities`.
+**FAM-45.** A family does not change the session `protocol_version` in `Welcome` and `Capabilities`.
+The family rules are the same in version 2 and in version 3.
 A family revision, the session protocol version, and the chain runtime version are separate numbers.
 A new family revision must not change the session protocol version.
 A change to the session protocol version or the chain runtime version must not change any family revision.

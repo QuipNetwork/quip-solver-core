@@ -17,6 +17,7 @@ use quip_proto::v1::{
 };
 use quip_protocol::lease::{verify_lease_result, TopologyView};
 use quip_protocol::scoring::{energy_milli, iqm_energy_from_milli};
+use quip_protocol::session::{COORDINATOR_PROTOCOL_VERSIONS, PROTOCOL_VERSION};
 use quip_protocol::target::Target;
 use quip_protocol::wire::{decode_i32_le, decode_spins_packed, encode_i32_le, encode_spins_packed};
 use std::collections::{HashMap, HashSet};
@@ -1084,6 +1085,8 @@ pub(crate) fn configure() -> Configure {
         heartbeat_s: 15,
         reconnect_window_s: 60,
         backend_toml: format!("num_sweeps = {CONFIGURED_SWEEPS}\n"),
+        beta_range: None,
+        beta_schedule: 0,
     }
 }
 
@@ -1117,6 +1120,22 @@ fn job_kind(job_id: &[u8], deadline_ms: u64, kind: JobKind, ising: IsingProblem)
     }
 }
 
+/// The `Welcome` for the solver whose `Hello` is in `outcome`. The driver is a
+/// coordinator that supports both protocol versions, so it answers with the
+/// version the solver speaks. A `Hello` with any other version already failed
+/// the handshake grade, and gets the current version.
+pub(crate) fn welcome(outcome: &SessionOutcome) -> Welcome {
+    let spoken = outcome
+        .hello
+        .as_ref()
+        .and_then(|h| h.capabilities.as_ref())
+        .map(|c| c.protocol_version)
+        .filter(|v| COORDINATOR_PROTOCOL_VERSIONS.contains(v));
+    Welcome {
+        protocol_version: spoken.unwrap_or(PROTOCOL_VERSION),
+    }
+}
+
 /// Read the first inbound message, which must be a valid `Hello`. Returns
 /// `false` (without touching `outcome.handshake_ok`) if the stream ended or
 /// the first message was something else.
@@ -1131,7 +1150,7 @@ pub(crate) async fn read_hello(
             outcome.handshake_ok = h.session_token == "test-token"
                 && h.capabilities
                     .as_ref()
-                    .is_some_and(|c| c.protocol_version == 2);
+                    .is_some_and(|c| COORDINATOR_PROTOCOL_VERSIONS.contains(&c.protocol_version));
             outcome.hello = Some(h);
             true
         }
@@ -1639,14 +1658,7 @@ async fn run_script(
     // 2. Handshake response, configuration, and the dense topology. The
     //    barrier is Ready plus the initial credit grant: no job may be sent
     //    before the miner has said it can take one.
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
     let _ = send(tx, coord_msg::Msg::Configure(configure())).await;
@@ -1947,14 +1959,7 @@ async fn run_script_one_job(
         return outcome;
     }
 
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
     let _ = send(tx, coord_msg::Msg::Configure(configure())).await;
@@ -1988,14 +1993,7 @@ async fn run_script_calibrate(
         return outcome;
     }
 
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
     let _ = send(tx, coord_msg::Msg::Configure(configure())).await;
@@ -2035,15 +2033,7 @@ async fn run_script_close(
         return outcome;
     }
 
-    if send_welcome
-        && !send(
-            &tx,
-            coord_msg::Msg::Welcome(Welcome {
-                protocol_version: 2,
-            }),
-        )
-        .await
-    {
+    if send_welcome && !send(&tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
 
@@ -2407,6 +2397,32 @@ mod tests {
             session_token: "test-token".into(),
             capabilities: Some(caps(backend)),
         }
+    }
+
+    /// The driver is a coordinator on both versions: it answers a solver on
+    /// its own version, and any other `Hello` on the current one.
+    #[test]
+    fn welcome_echoes_a_supported_version_and_defaults_to_the_current_one() {
+        let welcome_for = |version: Option<u32>| {
+            let hello = version.map(|protocol_version| Hello {
+                capabilities: Some(Capabilities {
+                    protocol_version,
+                    ..caps("cpu")
+                }),
+                ..Default::default()
+            });
+            let outcome = SessionOutcome {
+                hello,
+                ..Default::default()
+            };
+            welcome(&outcome).protocol_version
+        };
+        for supported in COORDINATOR_PROTOCOL_VERSIONS {
+            assert_eq!(welcome_for(Some(supported)), supported);
+        }
+        assert_eq!(welcome_for(Some(1)), PROTOCOL_VERSION);
+        assert_eq!(welcome_for(Some(PROTOCOL_VERSION + 1)), PROTOCOL_VERSION);
+        assert_eq!(welcome_for(None), PROTOCOL_VERSION);
     }
 
     fn caps(backend: &str) -> Capabilities {

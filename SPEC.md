@@ -237,11 +237,18 @@ Messages flow in this order:
    `Shutdown`.
 
 `Hello.capabilities` holds the protocol version, identity enums, limits, and supported features.
-Require `Hello.capabilities.protocol_version == 2` and send `Welcome { protocol_version: 2 }`.
+A solver speaks one protocol version and states it in `Hello.capabilities.protocol_version`.
+This release speaks version 3.
+A coordinator supports version 2 and version 3.
+It sends `Welcome` with the version that the solver stated, and it uses that version for the whole session.
 A Rust solver rejects any other welcome version with `ConfigInvalid`, exit code 64.
 A v1 peer cannot complete this handshake.
 The package name remains `quip.v1`.
-See the [coordinator upgrade guide](docs/coordinator-upgrade-v2.md) for every changed field number.
+
+Version 3 adds the beta ladder fields to version 2 and changes nothing else.
+A coordinator must not send those fields in a version 2 session.
+See the [version 3 upgrade guide](docs/coordinator-upgrade-v3.md) for the rules of a coordinator that supports both versions.
+See the [version 2 upgrade guide](docs/coordinator-upgrade-v2.md) for every field number that version 2 changed.
 
 `SetTarget.num_sweeps` can pin the sweep budget.
 A `gibbs` solver runs and reports twice this count.
@@ -522,6 +529,50 @@ The solver applies these rules:
 The Rust session applies the two `MALFORMED` rules to every job, whether or
 not the solver lists the feature.
 
+### Beta ladder
+
+In a version 3 session, a coordinator can set the two ends of the beta ladder
+and its shape. A version 2 session has none of these fields. `BetaRange` holds `hot`, the first rung, and `cold`, the last rung. Both are
+doubles. `BetaSchedule` is `BETA_SCHEDULE_GEOMETRIC`, with log-spaced rungs, or
+`BETA_SCHEDULE_LINEAR`, with evenly spaced rungs.
+
+Each setting has a session field and a model field:
+
+| Field | Scope |
+|---|---|
+| `Configure.beta_range`, 6, and `Configure.beta_schedule`, 7 | The session default. It applies to each plain job that does not set the field and to each model of a lease. |
+| `IsingProblem.beta_range`, 18, and `IsingProblem.beta_schedule`, 19 | One model. It overrides the session default. |
+
+The solver resolves the range and the schedule separately. For each one, the
+solver uses the first value that it finds, in this order:
+
+1. The `IsingProblem` field.
+2. The `Configure` field.
+3. For the range, the range that the solver derives from the coefficients of
+   the model. For the schedule, geometric.
+
+A later `Configure` replaces both session defaults. A `Configure` that does
+not set a field removes that default.
+
+Every version 3 solver gets the range. A solver that has no beta ladder, such
+as a quantum processing unit, ignores the range.
+
+A linear schedule needs a solver that lists `linear-schedule`, and a geometric
+schedule needs no feature.
+
+A range is valid when both ends are finite, `hot` is greater than 0, and `cold`
+is at least `hot`. A schedule is not valid when its value is
+unknown, or when it is linear and the solver does not list `linear-schedule`.
+
+| Condition | Solver behavior |
+|---|---|
+| A range or a schedule on an `IsingProblem` is not valid. | Send `Reject` with `MALFORMED`. |
+| A range or a schedule on `Configure` is not valid. | Send `Fatal` with exit code 64 and end the session. |
+
+Models that have the same range and schedule can share one ladder. A solver
+that batches models by ladder can then run differently weighted models in one
+launch.
+
 ### Calibration
 
 A solver can tune itself against reference instances before it mines.
@@ -619,8 +670,11 @@ Use `quip_protocol::scoring::energy_from_milli` to score stored milli integers.
 `ModelLimits::UNSTATED` makes no claim.
 A solver that lists `exact-coefficients` gets every job refused whose conversion to `C` is not exact.
 
+`SampleParams.beta_range` is the `(hot, cold)` range of the ladder, or `None` when the solver derives it.
+The session sets it from the `beta_range` fields.
+
 `SampleParams.schedule` is a `BetaSchedule`, `Geometric` by default.
-Session jobs are always `Geometric`.
+The session sets it from the `beta_schedule` fields.
 `BetaSchedule::build` builds either ladder.
 A solver whose ladder honours `Linear` lists `linear-schedule` in `BackendIdentity.features`.
 
@@ -1012,8 +1066,14 @@ async fn solver_is_conformant() {
 ## 7. Versioning
 
 Release `0.0.2-rc3` uses protocol version 2 and breaks the v1 wire contract.
-Update coordinators and solvers together. The protobuf package remains `quip.v1`.
+The protobuf package remains `quip.v1`.
 The retired field numbers remain reserved.
+
+Release `0.0.18-rc1` uses protocol version 3, which adds the beta ladder fields.
+A coordinator supports versions 2 and 3 during the change, so a version 2 solver keeps working.
+A version 3 solver needs a coordinator that supports version 3.
+Update the coordinator before the solvers.
+A later release removes version 2.
 
 Pin a tag. Never a branch, and never a bare revision.
 
@@ -1078,7 +1138,7 @@ For an `f64` CPU sampler, the output has this shape:
   "maxNodes": 100000,
   "maxEdges": 1000000,
   "features": [],
-  "protocolVersion": 2,
+  "protocolVersion": 3,
   "streamWidth": 1,
   "encodings": ["COEFFICIENT_ENCODING_I32", "COEFFICIENT_ENCODING_F64"],
   "generators": ["GENERATOR_ALGORITHM_BLAKE3_CHACHA8_V1"]

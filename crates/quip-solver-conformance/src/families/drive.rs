@@ -18,11 +18,12 @@ use quip_proto::v1::{
     coord_msg, ising_problem::Graph, miner_msg, Cancel, Capabilities, CoefficientEncoding,
     CoordMsg, EdgeList, FamilyBinding, FamilyDescriptor, GeneratorAlgorithm, IsingProblem,
     IsingProblemGenerator, Job, JobKind, MinerMsg, Ping, RejectReason, SetTarget, Shutdown,
-    Topology, Welcome,
+    Topology,
 };
 use quip_protocol::family::{reject_reason, support_code, CodePhase};
 use quip_protocol::lease::{Generator, LeaseSpec};
 use quip_protocol::scoring::energy_from_milli;
+use quip_protocol::session::COORDINATOR_PROTOCOL_VERSIONS;
 use quip_protocol::wire::{decode_spins_packed, encode_i32_le};
 use tokio::sync::mpsc;
 use tonic::{Status, Streaming};
@@ -206,11 +207,11 @@ pub(crate) fn grade_hello(caps: Option<&Capabilities>) -> (CaseOutcome, CaseOutc
         let failed = CaseOutcome::Failed("no Hello".to_owned());
         return (failed.clone(), failed);
     };
-    let version = if caps.protocol_version == 2 {
+    let version = if COORDINATOR_PROTOCOL_VERSIONS.contains(&caps.protocol_version) {
         CaseOutcome::Passed
     } else {
         CaseOutcome::Failed(format!(
-            "protocol_version is {}, FAM-45 requires 2",
+            "protocol_version is {}, FAM-45 requires 2 or 3",
             caps.protocol_version
         ))
     };
@@ -1817,7 +1818,7 @@ async fn run_family_script(
         .as_ref()
         .and_then(|hello| hello.capabilities.clone());
     let (version, generators) = grade_hello(caps.as_ref());
-    push_case(&mut outcome, "hello-protocol-version-2", None, version);
+    push_case(&mut outcome, "hello-protocol-version", None, version);
     push_case(
         &mut outcome,
         "generators-list-family-iff-generated",
@@ -1836,9 +1837,7 @@ async fn run_family_script(
     //    the `session-setup` case.
     if !send(
         tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
-        }),
+        coord_msg::Msg::Welcome(crate::driver::welcome(&outcome)),
     )
     .await
     {
@@ -1945,7 +1944,7 @@ pub async fn drive_miner_family(bin_path: &str, args: &[&str], socket: &str) -> 
             let lost = CaseOutcome::Failed("the session produced no outcome".to_owned());
             (lost.clone(), lost)
         };
-        push_case(&mut outcome, "hello-protocol-version-2", None, version);
+        push_case(&mut outcome, "hello-protocol-version", None, version);
         push_case(
             &mut outcome,
             "generators-list-family-iff-generated",
@@ -2133,11 +2132,16 @@ mod tests {
     }
 
     #[test]
-    fn protocol_version_must_be_two() {
+    fn protocol_version_must_be_two_or_three() {
         let mut caps = mock_caps();
-        assert_eq!(grade_hello(Some(&caps)).0, CaseOutcome::Passed);
-        caps.protocol_version = 1;
-        assert!(failed(&grade_hello(Some(&caps)).0));
+        for supported in [2, 3] {
+            caps.protocol_version = supported;
+            assert_eq!(grade_hello(Some(&caps)).0, CaseOutcome::Passed);
+        }
+        for other in [1, 4] {
+            caps.protocol_version = other;
+            assert!(failed(&grade_hello(Some(&caps)).0));
+        }
         assert_eq!(
             grade_hello(None),
             (

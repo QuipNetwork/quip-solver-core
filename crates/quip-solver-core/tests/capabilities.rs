@@ -20,7 +20,7 @@ fn generic_capabilities_output() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         concat!(
-            "{\"supportedKinds\":[\"ISING_SAMPLE\",\"ISING_GENERATE\",\"IQM_SAMPLE\"],\"maxNodes\":100000,\"maxEdges\":1000000,\"features\":[],\"protocolVersion\":2,\"streamWidth\":1,\"encodings\":[\"COEFFICIENT_ENCODING_I32\",\"COEFFICIENT_ENCODING_F64\"],\"generators\":[\"GENERATOR_ALGORITHM_BLAKE3_CHACHA8_V1\",\"GENERATOR_ALGORITHM_FAMILY_CHACHA8_V1\"],\"backend\":\"mock\",\"algorithm\":\"sa\",",
+            "{\"supportedKinds\":[\"ISING_SAMPLE\",\"ISING_GENERATE\",\"IQM_SAMPLE\"],\"maxNodes\":100000,\"maxEdges\":1000000,\"features\":[],\"protocolVersion\":3,\"streamWidth\":1,\"encodings\":[\"COEFFICIENT_ENCODING_I32\",\"COEFFICIENT_ENCODING_F64\"],\"generators\":[\"GENERATOR_ALGORITHM_BLAKE3_CHACHA8_V1\",\"GENERATOR_ALGORITHM_FAMILY_CHACHA8_V1\"],\"backend\":\"mock\",\"algorithm\":\"sa\",",
             "\"generatedFamilies\":[{\"familyId\":\"quip/charged-ice\",\"revisions\":[1]},{\"familyId\":\"quip/defects-static\",\"revisions\":[1]},{\"familyId\":\"quip/flow-static\",\"revisions\":[1]},{\"familyId\":\"quip/ice-fields\",\"revisions\":[1]},{\"familyId\":\"quip/ice-glass\",\"revisions\":[1]},{\"familyId\":\"quip/polariton-static\",\"revisions\":[1]},{\"familyId\":\"quip/twisted-ice-dimer\",\"revisions\":[1]},{\"familyId\":\"quip/two-commodity-routing\",\"revisions\":[1]}]}",
             "\n"
         )

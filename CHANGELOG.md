@@ -5,6 +5,54 @@ This file documents changes to the Quip solver contract.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.0.18-rc1
+
+Protocol version 3. It adds the beta ladder fields, so a coordinator can set
+the beta range and the beta schedule for a whole session or for one model. A
+solver built on this release speaks version 3 only. A coordinator supports
+versions 2 and 3, as [the version 3 upgrade guide](docs/coordinator-upgrade-v3.md)
+describes. Update the coordinator before the solvers. The default features do
+not change.
+
+### Added
+
+- `miner.proto`: the message `BetaRange`, with the doubles `hot` and `cold`,
+  in two new fields. `Configure.beta_range`, field 6, is the session default.
+  `IsingProblem.beta_range`, field 18, is the range of one model and overrides
+  the session default. The Rust, Python, and TypeScript bindings include them.
+- `miner.proto`: the enum `BetaSchedule`, with the values
+  `BETA_SCHEDULE_GEOMETRIC` = 1 and `BETA_SCHEDULE_LINEAR` = 2.
+  `Configure.beta_schedule`, field 7, is the session default.
+  `IsingProblem.beta_schedule`, field 19, is the schedule of one model and
+  overrides the session default. An unspecified schedule is geometric. The
+  Rust, Python, and TypeScript bindings include them.
+- The session rejects a job with `MALFORMED` when its range or schedule is not
+  valid. It sends `Fatal` with exit code 64 when the range or schedule in
+  `Configure` is not valid. A range is valid when both ends are finite, `hot`
+  is greater than 0, and `cold` is at least `hot`. A linear schedule is valid
+  for a solver that lists `linear-schedule`.
+- `quip_protocol::session::COORDINATOR_PROTOCOL_VERSIONS`, the versions 2 and 3
+  that a coordinator accepts in `Hello`.
+- `docs/coordinator-upgrade-v3.md`, the rules for a coordinator that supports
+  both versions.
+
+### Changed
+
+- `PROTOCOL_VERSION` is 3 in the Rust and Python packages. A solver states
+  version 3 in `Hello.capabilities` and `--capabilities`, and it rejects a
+  `Welcome` that has any other version, version 2 included.
+- The session sets `SampleParams.beta_range` and `SampleParams.schedule` from
+  the new fields. Session jobs and leases had no range and were always
+  geometric before.
+- The conformance driver accepts a solver on version 2 or version 3 and sends
+  `Welcome` with the version of the solver. The family case
+  `hello-protocol-version-2` is now `hello-protocol-version`.
+- The Python and TypeScript example solvers state version 3. They do not read
+  the beta ladder fields.
+- The generated Rust types `Configure` and `IsingProblem` have the new fields
+  `beta_range` and `beta_schedule`. A literal that lists every field needs
+  `beta_range: None` and `beta_schedule: 0`, or `..Default::default()`.
+
 ## 0.0.17
 
 ### Added

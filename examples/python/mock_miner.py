@@ -40,7 +40,7 @@ from quip_solver_core import ExitCode, miner_pb2, miner_pb2_grpc, scoring, sessi
 BACKEND = "mock-python"
 MAX_NODES = 100_000
 MAX_EDGES = 1_000_000
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 
 
 def capabilities_message() -> miner_pb2.Capabilities:
