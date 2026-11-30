@@ -7,7 +7,7 @@
 
 #[expect(
     clippy::large_enum_variant,
-    reason = "prost-generated CoordMsg stores the complete v2 Job by value"
+    reason = "prost-generated CoordMsg stores the complete Job by value"
 )]
 pub mod v1 {
     // An `include!` rather than a `mod` declaration, on purpose: rustfmt walks

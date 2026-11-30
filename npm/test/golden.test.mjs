@@ -69,7 +69,10 @@ test("diversity matches the golden vectors", () => {
 
 test("wire codecs round-trip", () => {
   const spins = Int8Array.from([1, -1, 1, 1, -1, -1, 1, -1, 1]);
-  assert.deepEqual(Array.from(consensus.decodeSpins(consensus.encodeSpins(spins))), Array.from(spins));
+  assert.deepEqual(
+    Array.from(consensus.decodeSpinsPacked(consensus.encodeSpinsPacked(spins), spins.length)),
+    Array.from(spins),
+  );
 
   const values = Int32Array.from([-2147483648, -1, 0, 1, 2147483647]);
   assert.deepEqual(Array.from(consensus.decodeI32Le(consensus.encodeI32Le(values))), Array.from(values));
@@ -90,10 +93,10 @@ test("malformed input is rejected rather than silently scored", () => {
 });
 
 test("malformed wire payloads are rejected", () => {
-  // Mirrors conformance/test_pyo3_parity.py: a 3-byte i32 payload and a spin
-  // byte that is neither 0x01 nor 0xFF must throw, not silently decode.
+  // Mirrors conformance/test_pyo3_parity.py: a 3-byte i32 payload and a
+  // packed spin payload of the wrong length must throw, not silently decode.
   assert.throws(() => consensus.decodeI32Le(Uint8Array.from([0x00, 0x00, 0x00])));
-  assert.throws(() => consensus.decodeSpins(Uint8Array.from([0x00])));
+  assert.throws(() => consensus.decodeSpinsPacked(Uint8Array.from([0x00, 0x00]), 8));
 });
 
 test("exit codes match the Python bindings", () => {

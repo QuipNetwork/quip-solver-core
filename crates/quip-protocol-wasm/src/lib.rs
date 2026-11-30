@@ -113,23 +113,6 @@ pub fn decode_i32_le(bytes: &[u8]) -> Result<Vec<i32>, JsError> {
     wire::decode_i32_le(bytes).map_err(|e| JsError::new(&e.to_string()))
 }
 
-/// Encode spins as one byte per spin.
-#[wasm_bindgen(js_name = encodeSpins)]
-#[must_use]
-pub fn encode_spins(spins: &[i8]) -> Vec<u8> {
-    wire::encode_spins(spins)
-}
-
-/// Decode one-byte spin values.
-///
-/// # Errors
-///
-/// Returns an error when the payload is malformed.
-#[wasm_bindgen(js_name = decodeSpins)]
-pub fn decode_spins(bytes: &[u8]) -> Result<Vec<i8>, JsError> {
-    wire::decode_spins(bytes).map_err(|e| JsError::new(&e.to_string()))
-}
-
 /// Encode spins as LSB-first bits, with 1 for +1 and zero padding.
 #[wasm_bindgen(js_name = encodeSpinsPacked)]
 #[must_use]

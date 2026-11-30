@@ -27,7 +27,8 @@ pub struct BackendIdentity {
 
 /// Feature string for a solver whose ladder honours
 /// [`BetaSchedule::Linear`](crate::BetaSchedule::Linear). A binary lists it in
-/// `BackendIdentity.features`; `--solve` refuses a linear schedule otherwise.
+/// `BackendIdentity.features`; `--solve` and a session refuse a linear schedule
+/// otherwise.
 pub const LINEAR_SCHEDULE_FEATURE: &str = "linear-schedule";
 
 /// Feature string for the refuse-not-quantize policy. A binary that lists it

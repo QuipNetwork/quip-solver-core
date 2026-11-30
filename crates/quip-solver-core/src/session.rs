@@ -1136,6 +1136,8 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
     // `Welcome` is the first message of a session. Until it arrives, nothing
     // has agreed on a protocol version.
     let mut welcome_seen = false;
+    // Set by the first `Configure`, the one that starts the session.
+    let mut configured = false;
 
     loop {
         // Read loop: owns the inbound stream and nothing else. Every outbound
@@ -1247,14 +1249,12 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
                     "coordinator sent {} before Welcome",
                     coord_msg_name(cm.msg.as_ref())
                 );
-                if ctrl_tx
-                    .send(fatal_msg(ExitCode::ConfigInvalid, detail.clone()).into())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+                // Recorded before the send: a coordinator that has already
+                // hung up fails the send, and the exit code must not depend
+                // on whether the `Fatal` got out.
+                let fatal = fatal_msg(ExitCode::ConfigInvalid, detail.clone());
                 protocol_failure = Some(SessionExit::new(ExitCode::ConfigInvalid, detail));
+                let _ = ctrl_tx.send(fatal.into()).await;
                 break;
             }
             match cm.msg {
@@ -1264,14 +1264,9 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
                     if let Err(e) = check_welcome(&w) {
                         // The coordinator learns why the session ended from the
                         // session: it never sees the process exit status.
-                        if ctrl_tx
-                            .send(fatal_msg(ExitCode::from(e), e.to_string()).into())
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
+                        let fatal = fatal_msg(ExitCode::from(e), e.to_string());
                         handshake_error = Some(e);
+                        let _ = ctrl_tx.send(fatal.into()).await;
                         break;
                     }
                     welcome_seen = true;
@@ -1286,18 +1281,21 @@ async fn run_connected_session<S: Sampler<C>, C: Coefficient>(
                     ladder = match SessionLadder::from_configure(id, &c) {
                         Ok(ladder) => ladder,
                         Err(detail) => {
-                            if ctrl_tx
-                                .send(fatal_msg(ExitCode::ConfigInvalid, detail.clone()).into())
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
+                            let fatal = fatal_msg(ExitCode::ConfigInvalid, detail.clone());
                             protocol_failure =
                                 Some(SessionExit::new(ExitCode::ConfigInvalid, detail));
+                            let _ = ctrl_tx.send(fatal.into()).await;
                             break;
                         }
                     };
+                    // Only the first `Configure` starts the session. A later
+                    // one resets the ladder defaults for the jobs and leases
+                    // admitted after it, and nothing else: a second `Ready`
+                    // and credit grant would push the pool past `cap`.
+                    if configured {
+                        continue;
+                    }
+                    configured = true;
                     sampler.apply_config(&c.backend_toml);
                     num_sweeps = num_sweeps_from_toml(&c.backend_toml);
                     let config = SessionConfig::from_configure(miner_id.into(), &c);
@@ -2814,6 +2812,100 @@ mod tests {
         assert_eq!(
             map_err_to_exit(result.unwrap_err(), "test"),
             ExitCode::ConfigInvalid
+        );
+    }
+
+    /// A later `Configure` resets the ladder defaults and nothing else. The
+    /// second one here sets no ladder field, so the next job is back on the
+    /// solver default. A second `Ready` would grant credits past the job
+    /// channel capacity.
+    #[tokio::test]
+    async fn a_later_configure_resets_the_ladder_defaults_without_a_second_ready() {
+        use quip_proto::v1::BetaSchedule as Wire;
+        let sampler = Arc::new(RangeRecorder(StdMutex::new(Vec::new())));
+        let (input, incoming) = mpsc::channel(8);
+        let (out, mut replies) = mpsc::channel(8);
+        let identity = BackendIdentity {
+            features: &[crate::LINEAR_SCHEDULE_FEATURE],
+            adapt: crate::adapt::AdaptBounds {
+                max_reads: 2,
+                ..test_identity().adapt
+            },
+            ..test_identity()
+        };
+        let families = generic_table();
+        let mut shutdown_deadline = None;
+        let session = run_connected_session(
+            ReceiverStream::new(incoming),
+            out,
+            "test",
+            &identity,
+            &families,
+            Arc::clone(&sampler),
+            None,
+            None,
+            &mut shutdown_deadline,
+        );
+        let coordinator = async move {
+            let send = |msg| input.send(Ok(CoordMsg { msg: Some(msg) }));
+            let mut readies = 0;
+            send(coord_msg::Msg::Welcome(quip_proto::v1::Welcome {
+                protocol_version: quip_protocol::session::PROTOCOL_VERSION,
+            }))
+            .await
+            .unwrap();
+            let configures = [
+                quip_proto::v1::Configure {
+                    beta_range: Some(quip_proto::v1::BetaRange {
+                        hot: 0.5,
+                        cold: 4.0,
+                    }),
+                    beta_schedule: Wire::Linear as i32,
+                    ..Default::default()
+                },
+                quip_proto::v1::Configure::default(),
+            ];
+            for (configure, num_reads) in configures.into_iter().zip(1..) {
+                send(coord_msg::Msg::Configure(configure)).await.unwrap();
+                send(ranged_job(num_reads, None, Wire::Unspecified))
+                    .await
+                    .unwrap();
+                loop {
+                    match replies.recv().await.unwrap().msg {
+                        Some(miner_msg::Msg::Ready(_)) => readies += 1,
+                        Some(miner_msg::Msg::Result(_)) => break,
+                        _ => {}
+                    }
+                }
+            }
+            send(coord_msg::Msg::Shutdown(quip_proto::v1::Shutdown {
+                grace_ms: 200,
+            }))
+            .await
+            .unwrap();
+            // Keep the reply channel open until the session has shut down.
+            while let Some(msg) = replies.recv().await {
+                if matches!(msg.msg, Some(miner_msg::Msg::Ready(_))) {
+                    readies += 1;
+                }
+            }
+            readies
+        };
+        let (result, readies) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(session, coordinator)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(readies, 1);
+        let mut seen = sampler.0.lock().unwrap().clone();
+        seen.sort_by_key(|(num_reads, ..)| *num_reads);
+        assert_eq!(
+            seen,
+            vec![
+                (1, Some((0.5, 4.0)), crate::BetaSchedule::Linear),
+                (2, None, crate::BetaSchedule::Geometric)
+            ]
         );
     }
 

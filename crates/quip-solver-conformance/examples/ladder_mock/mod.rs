@@ -45,7 +45,12 @@ fn ladder(kind: &str, (hot, cold): (f64, f64), rungs: usize) -> Vec<f64> {
 
 fn solve(input: &[u8], ran_kind: &str, reported_by: &str) -> Result<Value, String> {
     let p: Problem = serde_json::from_slice(input).map_err(|e| e.to_string())?;
-    if p.j.len() != p.edges.len() || p.num_reads == 0 || p.sweeps_per_beta == 0 {
+    if p.j.len() != p.edges.len()
+        || p.num_reads == 0
+        || p.sweeps_per_beta == 0
+        || p.beta_range
+            .is_some_and(|(hot, cold)| !(hot > 0.0 && cold >= hot))
+    {
         return Err("malformed problem".into());
     }
     let asked = p.beta_schedule_type.as_deref().unwrap_or("geometric");

@@ -262,7 +262,7 @@ Tests in `family_conformance.rs` keep this table equal to the contract.
 | `soft-defect-counter-diagnostic-only` | FAM-40 | review only | none | review: the Constraint class item of each `soft` contract (FAM-40) |
 | `adapted-families-hard-separate-ids` | FAM-41 | covered | host-only | `crates/quip-solver-conformance/tests/family_registry.rs::adapted_families_have_research_status`, `crates/quip-solver-conformance/tests/family_registry.rs::adapted_family_rule_violations_fail` |
 | `proto-existing-tags-unchanged` | FAM-44 | covered | host-only | `crates/quip-solver-conformance/tests/golden_wire.rs::canonical_encodings_match_the_fixture`, `crates/quip-solver-conformance/tests/golden_wire.rs::enum_numbers_match_the_fixture` |
-| `protocol-version-stays-2-with-families` | FAM-45 | covered | host-only | `crates/quip-solver-conformance/tests/golden_wire.rs::protocol_version_is_three`, `crates/quip-solver-core/tests/family_drive.rs::every_mode_passes_the_family_gate` (case `hello-protocol-version`) |
+| `families-add-no-protocol-version` | FAM-45 | covered | host-only | `crates/quip-solver-conformance/tests/golden_wire.rs::protocol_version_is_three`, `crates/quip-solver-core/tests/family_drive.rs::every_mode_passes_the_family_gate` (case `hello-protocol-version`) |
 | `lease-admission-degree-bound-too-large` | FAM-47 | covered | host-only | `crates/quip-solver-core/tests/family_drive.rs::every_mode_passes_the_family_gate` (case `degree-bound-too-large`) |
 | `coordinator-never-sets-family-on-legacy-lease` | FAM-48 | not covered | none | needs CO-2 |
 | `coordinator-regenerates-family-result` | FAM-53 | not covered | none | needs CO-2 |

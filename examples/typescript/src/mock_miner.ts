@@ -26,6 +26,7 @@ import { credentials, type ClientDuplexStream } from "@grpc/grpc-js";
 import {
   Algorithm,
   Backend,
+  BetaSchedule,
   Capabilities,
   CoefficientEncoding,
   consensus,
@@ -33,6 +34,7 @@ import {
   JobKind,
   RejectReason,
   MinerServiceClient,
+  type BetaRange,
   type CoordMsg,
   type IsingProblem,
   type Job,
@@ -139,6 +141,32 @@ function capabilities(): Capabilities {
 
 /** Thrown for anything malformed on the wire; the caller rejects the job. */
 class MalformedProblem extends Error {}
+
+/**
+ * Rejects a beta range or a beta schedule that is not valid. `Configure` and
+ * `IsingProblem` carry the same two fields. This mock builds no ladder and
+ * lists no `linear-schedule` feature, but it owes the check, so that a
+ * coordinator gets one answer from every solver.
+ */
+export function checkBetaLadder(range: BetaRange | undefined, schedule: BetaSchedule): void {
+  if (range) {
+    const { hot, cold } = range;
+    if (!(Number.isFinite(hot) && Number.isFinite(cold) && hot > 0 && cold >= hot)) {
+      throw new MalformedProblem(
+        "beta_range needs both ends finite, hot above 0, and cold at least hot",
+      );
+    }
+  }
+  if (schedule === BetaSchedule.BETA_SCHEDULE_LINEAR) {
+    throw new MalformedProblem('BETA_SCHEDULE_LINEAR needs a solver that lists "linear-schedule"');
+  }
+  if (
+    schedule !== BetaSchedule.BETA_SCHEDULE_UNSPECIFIED &&
+    schedule !== BetaSchedule.BETA_SCHEDULE_GEOMETRIC
+  ) {
+    throw new MalformedProblem(`unknown beta schedule value ${schedule}`);
+  }
+}
 /** Thrown when a job names a topology this session never received. */
 class MissingTopology extends Error {}
 
@@ -299,6 +327,7 @@ class Session {
   private jobsDone = 0n;
   private abandonedGeneration = 0n;
   private sawWelcome = false;
+  private configured = false;
   private sawShutdown = false;
 
   constructor(
@@ -371,6 +400,7 @@ class Session {
     let decoded;
     try {
       decoded = decodeProblem(job.ising, this.topologies);
+      checkBetaLadder(job.ising?.betaRange, job.ising?.betaSchedule ?? 0);
     } catch (e) {
       await this.reject(
         jobId,
@@ -414,27 +444,41 @@ class Session {
     await this.send({ jobRequest: { credits: 1 } });
   }
 
+  /** Says why the session ends, closes the stream, and returns the exit code. */
+  private async fatal(exitCode: number, reason: string): Promise<number> {
+    process.stderr.write(`error: ${reason}\n`);
+    await this.send({ fatal: { exitCode, reason, restartRequired: false } });
+    this.stream.end();
+    return exitCode;
+  }
+
   /** Dispatches one coordinator message. Returns an exit code to stop. */
   async handle(msg: CoordMsg): Promise<number | undefined> {
     if (msg.welcome) {
       if (msg.welcome.protocolVersion !== PROTOCOL_VERSION) {
-        const reason = `unexpected protocol version in Welcome: ${msg.welcome.protocolVersion}`;
-        process.stderr.write(`error: ${reason}\n`);
-        await this.send({
-          fatal: {
-            exitCode: ExitCode.CONFIG_INVALID,
-            reason,
-            restartRequired: false,
-          },
-        });
-        this.stream.end();
-        return ExitCode.CONFIG_INVALID;
+        return this.fatal(
+          ExitCode.CONFIG_INVALID,
+          `unexpected protocol version in Welcome: ${msg.welcome.protocolVersion}`,
+        );
       }
       this.sawWelcome = true;
       return undefined;
     }
 
     if (msg.configure) {
+      // A ladder that is not valid ends the session, on the first Configure
+      // and on a later one.
+      try {
+        checkBetaLadder(msg.configure.betaRange, msg.configure.betaSchedule);
+      } catch (e) {
+        return this.fatal(ExitCode.CONFIG_INVALID, (e as Error).message);
+      }
+      // Only the first Configure starts the session. A later one resets the
+      // beta ladder defaults.
+      if (this.configured) {
+        return undefined;
+      }
+      this.configured = true;
       this.sessionSweeps = numSweepsFromToml(msg.configure.backendToml ?? "");
       await this.send({ ready: {} });
       // Open the pipeline to the depth the coordinator asked for.
@@ -638,6 +682,12 @@ export function parseSolveProblem(parsed: unknown): SolveProblem {
     !(Array.isArray(range) && range.length === 2 && range.every((x) => typeof x === "number"))
   ) {
     throw new Error("beta_range must be null or [hot, cold]");
+  }
+  if (range !== null) {
+    const [hot, cold] = range as [number, number];
+    if (!(hot > 0 && cold >= hot)) {
+      throw new Error("beta_range needs hot above 0 and cold at least hot");
+    }
   }
   return {
     h,

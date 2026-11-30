@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass, field
@@ -40,7 +41,7 @@ from quip_solver_core import ExitCode, miner_pb2, miner_pb2_grpc, scoring, sessi
 BACKEND = "mock-python"
 MAX_NODES = 100_000
 MAX_EDGES = 1_000_000
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = session.PROTOCOL_VERSION
 
 
 def capabilities_message() -> miner_pb2.Capabilities:
@@ -261,6 +262,7 @@ class Session:
 
         try:
             h, j, edges = decode_problem(job.ising, self.topologies)
+            session.check_beta_ladder(job.ising)
         except MissingTopology:
             await self.reject(job_id, miner_pb2.TOPOLOGY_MISSING)
             return
@@ -319,6 +321,19 @@ class Session:
             return None
 
         if which == "configure":
+            # This mock builds no beta ladder, but it owes the check: a ladder
+            # that is not valid ends the session, on the first Configure and
+            # on a later one.
+            try:
+                session.check_beta_ladder(msg.configure)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                await self.send_fatal(ExitCode.CONFIG_INVALID, str(exc))
+                return ExitCode.CONFIG_INVALID
+            # Only the first Configure starts the session. A later one resets
+            # the beta ladder defaults.
+            if self.config is not None:
+                return None
             self.config = session.session_config_from_configure(
                 self.miner_id, msg.configure
             )
@@ -469,6 +484,18 @@ def parse_solve_problem(problem: object) -> dict:
         raise ValueError(
             "beta_schedule_type 'linear' needs a solver that lists linear-schedule"
         )
+    beta_range = problem["beta_range"]
+    if beta_range is not None:
+        # bool is an int in Python, and json.load accepts Infinity.
+        if (
+            not isinstance(beta_range, list)
+            or len(beta_range) != 2
+            or any(type(end) not in (int, float) for end in beta_range)
+        ):
+            raise ValueError("beta_range must be null or [hot, cold]")
+        hot, cold = beta_range
+        if not (math.isfinite(hot) and math.isfinite(cold) and 0 < hot <= cold):
+            raise ValueError("beta_range needs hot above 0 and cold at least hot")
     edges = [tuple(e) for e in problem["edges"]]
     if any(len(e) != 2 for e in edges):
         raise ValueError("each edge must be a [u, v] pair")

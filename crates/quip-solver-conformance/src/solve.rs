@@ -708,7 +708,7 @@ async fn base_cases(bin: &str, adv: &Advertised, base: &Problem, report: &mut So
     report.grade("solve", first.map(|_| ()));
     report.grade("same-seed", same_seed);
 
-    let malformed: [(&'static str, Vec<u8>); 9] = [
+    let malformed: [(&'static str, Vec<u8>); 10] = [
         ("malformed-json", b"not json".to_vec()),
         (
             "unknown-key",
@@ -758,6 +758,12 @@ async fn base_cases(bin: &str, adv: &Advertised, base: &Problem, report: &mut So
             "unknown-schedule",
             edited(base, |o| {
                 let _ = o.insert("beta_schedule_type".into(), json!("cosine"));
+            }),
+        ),
+        (
+            "reversed-beta-range",
+            edited(base, |o| {
+                let _ = o.insert("beta_range".into(), json!([4.0, 0.5]));
             }),
         ),
     ];

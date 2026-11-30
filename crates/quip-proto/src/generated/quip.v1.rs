@@ -75,6 +75,9 @@ pub struct Welcome {
     #[prost(uint32, tag = "1")]
     pub protocol_version: u32,
 }
+/// The first Configure starts the session. In a version 3 session a later one
+/// resets the two beta ladder defaults and changes nothing else: the solver
+/// sends no second Ready, and keeps fields 1 to 5 of the first.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Configure {
     #[prost(uint32, tag = "1")]

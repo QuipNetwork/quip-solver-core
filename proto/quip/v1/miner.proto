@@ -136,6 +136,9 @@ message Hello {
 
 message Welcome { uint32 protocol_version = 1; }
 
+// The first Configure starts the session. In a version 3 session a later one
+// resets the two beta ladder defaults and changes nothing else: the solver
+// sends no second Ready, and keeps fields 1 to 5 of the first.
 message Configure {
   uint32 queue_depth    = 1;
   uint32 idle_timeout_s = 2;

@@ -10,14 +10,16 @@
 
 use quip_proto::v1::miner_service_server::{MinerService, MinerServiceServer};
 use quip_proto::v1::{
-    coord_msg, ising_problem, miner_msg, Calibrate, CalibrateOutcome, CalibrationInstance, Cancel,
-    Capabilities, Configure, CoordMsg, EdgeList, GetCapabilities, Hello, IqmProblem, IsingProblem,
-    IsingProblemGenerator, Job, JobKind, MinerMsg, Ping, RejectReason, SetTarget, Shutdown,
-    Status as MinerStatus, Topology, Welcome,
+    coord_msg, ising_problem, miner_msg, BetaRange, BetaSchedule, Calibrate, CalibrateOutcome,
+    CalibrationInstance, Cancel, Capabilities, Configure, CoordMsg, EdgeList, GetCapabilities,
+    Hello, IqmProblem, IsingProblem, IsingProblemGenerator, Job, JobKind, MinerMsg, Ping,
+    RejectReason, SetTarget, Shutdown, Status as MinerStatus, Topology, Welcome,
 };
 use quip_protocol::lease::{verify_lease_result, TopologyView};
 use quip_protocol::scoring::{energy_milli, iqm_energy_from_milli};
-use quip_protocol::session::{COORDINATOR_PROTOCOL_VERSIONS, PROTOCOL_VERSION};
+use quip_protocol::session::{
+    supports_beta_ladder, COORDINATOR_PROTOCOL_VERSIONS, PROTOCOL_VERSION,
+};
 use quip_protocol::target::Target;
 use quip_protocol::wire::{decode_i32_le, decode_spins_packed, encode_i32_le, encode_spins_packed};
 use std::collections::{HashMap, HashSet};
@@ -254,7 +256,7 @@ const REQUIRED_RESULTS: [&[u8]; 5] = [
 /// a fast sampler legitimately finishes before the `Cancel` lands. Its
 /// *forbidden* outcomes are graded instead (see
 /// [`live_cancel_conformant`](DriverReport::live_cancel_conformant)).
-const PERMITTED_RESULTS: [&[u8]; 7] = [
+const PERMITTED_RESULTS: [&[u8]; 10] = [
     b"job-1",
     b"job-2",
     b"job-hash",
@@ -262,7 +264,27 @@ const PERMITTED_RESULTS: [&[u8]; 7] = [
     b"job-seeded",
     b"job-warm-proof",
     b"job-cancel",
+    LADDER_DEFAULT_JOB_ID,
+    LADDER_JOB_ID,
+    LADDER_LINEAR_JOB_ID,
 ];
+
+/// Job on the session ladder a later `Configure` set. Version 3 sessions only.
+const LADDER_DEFAULT_JOB_ID: &[u8] = b"job-ladder-default";
+/// Job that carries its own valid range and a geometric schedule.
+const LADDER_JOB_ID: &[u8] = b"job-ladder";
+/// Job that asks for a linear schedule: solved by a solver that lists
+/// [`LINEAR_SCHEDULE_FEATURE`], rejected as `MALFORMED` by any other.
+const LADDER_LINEAR_JOB_ID: &[u8] = b"job-ladder-linear";
+/// Job whose range has its cold end below its hot end.
+const LADDER_BAD_RANGE_JOB_ID: &[u8] = b"job-bad-range";
+/// Job whose schedule value no version defines.
+const LADDER_BAD_SCHEDULE_JOB_ID: &[u8] = b"job-bad-schedule";
+
+/// The feature string a solver lists when its ladder can be linear. Mirrors
+/// `quip_solver_core::LINEAR_SCHEDULE_FEATURE`, which this crate cannot depend
+/// on (see [`GIBBS_SWEEP_MULTIPLIER`]).
+pub const LINEAR_SCHEDULE_FEATURE: &str = "linear-schedule";
 
 /// The feature string a solver lists in `Hello.features` when it uses
 /// `IsingProblem.initial_spins`. Mirrors `quip_solver_core::INITIAL_SPINS_FEATURE`,
@@ -306,6 +328,7 @@ impl DriverReport {
             && self.has_reject(b"job-gate", RejectReason::UnsupportedKind)
             && self.has_reject(b"job-old", RejectReason::Expired)
             && self.warm_start_conformant()
+            && self.ladder_conformant()
             && self.lease_conformant()
             && self.iqm_conformant()
             && self.calibrate_conformant()
@@ -539,6 +562,43 @@ impl DriverReport {
             })
     }
 
+    /// True when the session ran on a version that carries the beta ladder.
+    /// Only then does the walk send a ladder field or a later `Configure`,
+    /// and only then is [`ladder_conformant`](Self::ladder_conformant) graded.
+    #[must_use]
+    pub fn speaks_beta_ladder(&self) -> bool {
+        speaks_beta_ladder(self.hello.as_ref())
+    }
+
+    /// A version 3 solver answers the beta ladder: it solves a job on the
+    /// session default and a job with its own range, and rejects a range or a
+    /// schedule that is not valid as `MALFORMED`. A linear schedule is solved
+    /// by a solver that lists [`LINEAR_SCHEDULE_FEATURE`] and rejected as
+    /// `MALFORMED` by any other.
+    ///
+    /// The later `Configure` that sets the session default must not start the
+    /// session again. That is graded by the credit ledger: a second grant
+    /// leaves more credits than jobs.
+    ///
+    /// A version 2 session passes: the walk sends it none of this.
+    #[must_use]
+    pub fn ladder_conformant(&self) -> bool {
+        if !self.speaks_beta_ladder() {
+            return true;
+        }
+        let solved = |id: &[u8]| self.results.iter().any(|r| r.job_id == id);
+        let linear = if advertises_linear_schedule(self.hello.as_ref()) {
+            solved(LADDER_LINEAR_JOB_ID)
+        } else {
+            self.has_reject(LADDER_LINEAR_JOB_ID, RejectReason::Malformed)
+        };
+        solved(LADDER_DEFAULT_JOB_ID)
+            && solved(LADDER_JOB_ID)
+            && linear
+            && self.has_reject(LADDER_BAD_RANGE_JOB_ID, RejectReason::Malformed)
+            && self.has_reject(LADDER_BAD_SCHEDULE_JOB_ID, RejectReason::Malformed)
+    }
+
     /// Every `Status.headroom` the solver sent is a finite fraction in
     /// `0.0..=1.0`. An unset headroom passes: reporting it is optional.
     #[must_use]
@@ -617,6 +677,14 @@ impl DriverReport {
                     "warm start (not advertised, not graded)"
                 },
                 self.warm_start_conformant(),
+            ),
+            (
+                if self.speaks_beta_ladder() {
+                    "beta ladder"
+                } else {
+                    "beta ladder (version 2 session, not sent)"
+                },
+                self.ladder_conformant(),
             ),
             ("ping ack", self.ping_acked),
             ("cancel ack", self.cancel_acked),
@@ -770,9 +838,13 @@ pub(crate) enum ScriptKind {
     /// The full conformance walk: handshake, capabilities, ping, jobs,
     /// rejects, cancellation, shutdown.
     Full,
-    /// Send a `Welcome` with an unsupported `protocol_version` and observe how
-    /// the miner rejects it (expected: `Fatal` + exit `ConfigInvalid`).
+    /// Send a `Welcome` on the supported version the miner does not speak and
+    /// observe how the miner rejects it (expected: `Fatal` + exit
+    /// `ConfigInvalid`).
     BadWelcome,
+    /// Handshake, then a `Configure` whose beta range is not valid (expected:
+    /// `Fatal` + exit `ConfigInvalid`, and no `Ready`).
+    BadConfigure,
     /// Handshake, one valid job, then wait. No `Shutdown`. A miner that ends
     /// the session after a device fault closes on its own. A miner that keeps
     /// reading hangs until the harness timeout.
@@ -811,6 +883,7 @@ impl ScriptKind {
                 match self {
                     Self::Full => run_script(&mut inbound, &tx).await,
                     Self::BadWelcome => run_script_bad_welcome(&mut inbound, &tx).await,
+                    Self::BadConfigure => run_script_bad_configure(&mut inbound, &tx).await,
                     Self::OneJobThenWait => run_script_one_job(&mut inbound, &tx).await,
                     Self::Calibrate => run_script_calibrate(&mut inbound, &tx).await,
                     // These two take the sender by value: dropping it is the whole
@@ -1123,7 +1196,9 @@ fn job_kind(job_id: &[u8], deadline_ms: u64, kind: JobKind, ising: IsingProblem)
 /// The `Welcome` for the solver whose `Hello` is in `outcome`. The driver is a
 /// coordinator that supports both protocol versions, so it answers with the
 /// version the solver speaks. A `Hello` with any other version already failed
-/// the handshake grade, and gets the current version.
+/// the handshake grade, and gets the current version: that is how a
+/// coordinator refuses it, because the solver answers a `Welcome` on a version
+/// it does not speak with `Fatal`.
 pub(crate) fn welcome(outcome: &SessionOutcome) -> Welcome {
     let spoken = outcome
         .hello
@@ -1133,6 +1208,19 @@ pub(crate) fn welcome(outcome: &SessionOutcome) -> Welcome {
         .filter(|v| COORDINATOR_PROTOCOL_VERSIONS.contains(v));
     Welcome {
         protocol_version: spoken.unwrap_or(PROTOCOL_VERSION),
+    }
+}
+
+/// A `Welcome` the solver whose `Hello` is in `outcome` must reject: the
+/// supported version that is not the one [`welcome`] answers with.
+fn mismatched_welcome(outcome: &SessionOutcome) -> Welcome {
+    let spoken = welcome(outcome).protocol_version;
+    let other = COORDINATOR_PROTOCOL_VERSIONS
+        .into_iter()
+        .find(|v| *v != spoken)
+        .unwrap_or(0);
+    Welcome {
+        protocol_version: other,
     }
 }
 
@@ -1406,6 +1494,100 @@ fn grade_iqm_result(r: &quip_proto::v1::Result) -> Result<usize, String> {
         }
     }
     Ok(r.solutions.len())
+}
+
+fn speaks_beta_ladder(hello: Option<&Hello>) -> bool {
+    hello
+        .and_then(|h| h.capabilities.as_ref())
+        .is_some_and(|c| supports_beta_ladder(c.protocol_version))
+}
+
+fn advertises_linear_schedule(hello: Option<&Hello>) -> bool {
+    hello
+        .and_then(|h| h.capabilities.as_ref())
+        .is_some_and(|c| c.features.iter().any(|f| f == LINEAR_SCHEDULE_FEATURE))
+}
+
+/// `valid_ising` with a beta range and a schedule of its own.
+fn ladder_ising(range: Option<(f64, f64)>, schedule: i32) -> IsingProblem {
+    IsingProblem {
+        beta_range: range.map(|(hot, cold)| BetaRange { hot, cold }),
+        beta_schedule: schedule,
+        ..valid_ising()
+    }
+}
+
+/// The beta ladder, in a version 3 session only: a version 2 solver drops the
+/// fields unread and starts the session again on a second `Configure`, so the
+/// walk sends it neither.
+///
+/// A later `Configure` sets a session range, five jobs follow, and one more
+/// `Configure` clears the range again. The barrier is one credit per job. A
+/// solver that answers the later `Configure` with a second grant leaves the
+/// ledger with more credits than jobs.
+///
+/// Both later `Configure` messages leave `backend_toml` empty. A solver that
+/// takes its sweep count from them reports the default from then on, and
+/// fails [`DriverReport::sweeps_honoured`].
+async fn run_ladder(
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+    inbound: &mut Streaming<MinerMsg>,
+    outcome: &mut SessionOutcome,
+    deadline_ms: u64,
+) {
+    if !speaks_beta_ladder(outcome.hello.as_ref()) {
+        return;
+    }
+    let _ = send(
+        tx,
+        coord_msg::Msg::Configure(Configure {
+            beta_range: Some(BetaRange {
+                hot: 0.5,
+                cold: 4.0,
+            }),
+            ..Configure::default()
+        }),
+    )
+    .await;
+    let unspecified = BetaSchedule::Unspecified as i32;
+    let solved = [
+        (LADDER_DEFAULT_JOB_ID, ladder_ising(None, unspecified)),
+        (
+            LADDER_JOB_ID,
+            ladder_ising(Some((0.25, 8.0)), BetaSchedule::Geometric as i32),
+        ),
+        // Solved or rejected, by what the solver lists. A spec is on file
+        // either way, so a Result is re-scored.
+        (
+            LADDER_LINEAR_JOB_ID,
+            ladder_ising(None, BetaSchedule::Linear as i32),
+        ),
+    ];
+    for (job_id, ising) in solved {
+        let _ = dispatch(
+            tx,
+            outcome,
+            job(job_id, deadline_ms, ising),
+            Some(valid_spec()),
+        )
+        .await;
+    }
+    let refused = [
+        (
+            LADDER_BAD_RANGE_JOB_ID,
+            ladder_ising(Some((4.0, 0.5)), unspecified),
+        ),
+        (LADDER_BAD_SCHEDULE_JOB_ID, ladder_ising(None, 99)),
+    ];
+    for (job_id, ising) in refused {
+        let _ = dispatch(tx, outcome, job(job_id, deadline_ms, ising), None).await;
+    }
+    let _ = send(tx, coord_msg::Msg::Configure(Configure::default())).await;
+    let expect_credits = outcome.jobs_dispatched as u64;
+    let _ = read_until(inbound, outcome, "beta-ladder", |o| {
+        o.credits_refunded() >= expect_credits
+    })
+    .await;
 }
 
 /// Send one `IQM_SAMPLE` job and wait for its terminal reply and its credit.
@@ -1824,6 +2006,9 @@ async fn run_script(
     })
     .await;
 
+    // 8b. The beta ladder, in a version 3 session only.
+    run_ladder(tx, inbound, &mut outcome, future).await;
+
     // 9. Live-generation cancel: dispatch a job and immediately cancel its own
     //    generation. Whether the sampler finishes first is a race no external
     //    driver can win, so this grades the outcomes that are wrong either
@@ -1918,9 +2103,11 @@ async fn run_script(
     outcome
 }
 
-/// Handshake, then send a `Welcome` advertising an unsupported protocol
-/// version. A conformant miner rejects this cleanly: it emits `Fatal` and
-/// disconnects instead of proceeding to `Configure`.
+/// Handshake, then send a `Welcome` with the supported version the solver
+/// does not speak. A conformant miner rejects this cleanly: it emits `Fatal`
+/// and disconnects instead of proceeding to `Configure`. The other supported
+/// version is the strict case: a solver that accepts any version a coordinator
+/// supports would pass a check against an unsupported one.
 async fn run_script_bad_welcome(
     inbound: &mut Streaming<MinerMsg>,
     tx: &mpsc::Sender<Result<CoordMsg, Status>>,
@@ -1931,16 +2118,40 @@ async fn run_script_bad_welcome(
         return outcome;
     }
 
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 1,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(mismatched_welcome(&outcome))).await {
         return outcome;
     }
+
+    drain_to_end(inbound, &mut outcome).await;
+    outcome
+}
+
+/// Handshake, then a `Configure` whose beta range has its cold end below its
+/// hot end. A conformant version 3 miner sends `Fatal` and exits 64 without a
+/// `Ready`. Sampling every model on a ladder nobody chose is the alternative.
+async fn run_script_bad_configure(
+    inbound: &mut Streaming<MinerMsg>,
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+) -> SessionOutcome {
+    let mut outcome = SessionOutcome::default();
+
+    if !read_hello(inbound, &mut outcome).await {
+        return outcome;
+    }
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
+        return outcome;
+    }
+    let _ = send(
+        tx,
+        coord_msg::Msg::Configure(Configure {
+            beta_range: Some(BetaRange {
+                hot: 4.0,
+                cold: 0.5,
+            }),
+            ..configure()
+        }),
+    )
+    .await;
 
     drain_to_end(inbound, &mut outcome).await;
     outcome
@@ -2277,6 +2488,12 @@ pub async fn drive_miner_bad_welcome(bin_path: &str, socket: &str) -> DriverRepo
     drive_miner_with_script(bin_path, &[], socket, ScriptKind::BadWelcome).await
 }
 
+/// Send a version 3 miner a `Configure` whose beta range is not valid. Grade
+/// it with [`DriverReport::bad_configure_conformant`].
+pub async fn drive_miner_bad_configure(bin_path: &str, socket: &str) -> DriverReport {
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::BadConfigure).await
+}
+
 /// Handshake, one valid job, then wait. Does not send `Shutdown`.
 pub async fn drive_miner_one_job(bin_path: &str, socket: &str) -> DriverReport {
     drive_miner_with_script(bin_path, &[], socket, ScriptKind::OneJobThenWait).await
@@ -2328,6 +2545,16 @@ impl DriverReport {
                 .as_ref()
                 .is_some_and(|(code, _)| *code == EXIT_CONFIG_INVALID)
             && self.results.is_empty()
+    }
+
+    /// Verdict for [`drive_miner_bad_configure`]: a version 3 miner explains
+    /// itself with `Fatal`, exits 64, and never says `Ready`. A `Ready` would
+    /// mean it took the session on a ladder the coordinator did not ask for.
+    ///
+    /// Not a verdict for a version 2 miner, which does not read the field.
+    #[must_use]
+    pub fn bad_configure_conformant(&self) -> bool {
+        self.bad_welcome_conformant() && !self.ready_received
     }
 
     /// Verdict for [`drive_miner_close_after_welcome`]: a coordinator that
@@ -2536,6 +2763,84 @@ mod tests {
         r.cancelled_watermark = CANCEL_GENERATION;
         r.terminal = Terminal::Closed;
         r
+    }
+
+    /// The ladder rows a version 3 solver that lists no linear schedule owes.
+    fn ladder_report() -> DriverReport {
+        let mut r = conformant_report();
+        let mut hello = hello("mock");
+        hello.capabilities.as_mut().unwrap().protocol_version = PROTOCOL_VERSION;
+        r.capabilities_received = hello.capabilities.clone();
+        r.hello = Some(hello);
+        r.results.extend([
+            result(LADDER_DEFAULT_JOB_ID, 500, Some(500)),
+            result(LADDER_JOB_ID, 500, Some(500)),
+        ]);
+        r.rejects.extend(
+            [
+                LADDER_LINEAR_JOB_ID,
+                LADDER_BAD_RANGE_JOB_ID,
+                LADDER_BAD_SCHEDULE_JOB_ID,
+            ]
+            .map(|job_id| ObservedReject {
+                job_id: job_id.to_vec(),
+                reason: RejectReason::Malformed as i32,
+            }),
+        );
+        r.job_request_credits.extend([1; 5]);
+        r.jobs_dispatched += 5;
+        r
+    }
+
+    #[test]
+    fn the_beta_ladder_is_graded_in_a_version_three_session_only() {
+        // The base report is a version 2 session: no ladder job, and a pass.
+        let v2 = conformant_report();
+        assert!(!v2.speaks_beta_ladder());
+        assert!(
+            v2.ladder_conformant() && v2.is_conformant(),
+            "{}",
+            v2.summary()
+        );
+
+        let v3 = ladder_report();
+        assert!(v3.speaks_beta_ladder());
+        assert!(v3.is_conformant(), "{}", v3.summary());
+
+        // A version 3 solver that ignores the fields answers every job.
+        let mut ignores = ladder_report();
+        ignores
+            .rejects
+            .retain(|r| r.job_id != LADDER_BAD_RANGE_JOB_ID);
+        assert!(!ignores.ladder_conformant());
+        assert!(!ignores.is_conformant());
+
+        // Listing the feature turns the linear reject into a defect.
+        let mut lists = ladder_report();
+        let caps = lists.hello.as_mut().unwrap().capabilities.as_mut().unwrap();
+        caps.features.push(LINEAR_SCHEDULE_FEATURE.to_owned());
+        assert!(!lists.ladder_conformant());
+        lists.rejects.retain(|r| r.job_id != LADDER_LINEAR_JOB_ID);
+        lists
+            .results
+            .push(result(LADDER_LINEAR_JOB_ID, 500, Some(500)));
+        assert!(lists.ladder_conformant());
+
+        // A second grant for the later Configure breaks the ledger.
+        let mut regrants = ladder_report();
+        regrants.job_request_credits.push(3);
+        assert!(!regrants.is_conformant());
+    }
+
+    #[test]
+    fn a_bad_configure_must_not_reach_ready() {
+        let mut r = bare_report();
+        r.handshake_ok = true;
+        r.exit_code = EXIT_CONFIG_INVALID;
+        r.fatal = Some((EXIT_CONFIG_INVALID, "bad range".to_owned()));
+        assert!(r.bad_configure_conformant());
+        r.ready_received = true;
+        assert!(!r.bad_configure_conformant());
     }
 
     #[test]

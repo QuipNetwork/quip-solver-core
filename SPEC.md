@@ -64,7 +64,7 @@ and `bounds`, and it rejects any other key.
 | `num_reads` | integer, at least 1 | Reads to return. |
 | `num_sweeps` | integer | Sweeps per read. |
 | `sweeps_per_beta` | integer, at least 1 | Sweeps at each beta rung. |
-| `beta_range` | `null` or `[hot, cold]` | Beta at the two ends of the ladder. `null` lets the solver choose. |
+| `beta_range` | `null` or `[hot, cold]` | Beta at the two ends of the ladder. `hot` is greater than 0, and `cold` is at least `hot`. `null` lets the solver choose. |
 | `beta_schedule_type` | `"geometric"` or `"linear"` | Optional. Absent means `"geometric"`. |
 | `seed` | integer from 0 to 2^64 − 1 | Random seed. The same seed gives the same samples. |
 | `anneal_time_us` | integer, at least 1 | Optional. Anneal time of each read in microseconds, for a quantum annealer. Only a solver that lists `anneal-time` accepts it. |
@@ -92,7 +92,8 @@ numbers, the beta at each rung in the order the solve visited them.
 `reported_by` is `"sampler"` when the solver's own sampler stated the ladder,
 and `"sdk"` when the SDK built it from the request because the sampler did not
 state one. For a ladder built from the request, the rung count is `num_sweeps`
-divided by `sweeps_per_beta`, rounded down, and at least 1.
+divided by `sweeps_per_beta`, rounded down, and at least 1. A ladder of one
+rung holds the `cold` end.
 `beta_schedule_type` equals `beta_ladder.kind`, so a solver that ran a
 different kind than the one asked reports the kind it ran. A solver that
 cannot run the requested schedule still refuses with exit 64.
@@ -128,6 +129,7 @@ The input is malformed, exit 64, when any of these holds:
 - `j` and `edges` differ in length.
 - An endpoint is outside `h`.
 - An edge joins a node to itself.
+- `beta_range` has a `hot` end that is not greater than 0, or a `cold` end below `hot`.
 - `beta_schedule_type` is not `"geometric"` or `"linear"`.
 - `beta_schedule_type` is `"linear"` and the solver does not list `linear-schedule`.
 - `anneal_time_us` is present and the solver does not list `anneal-time`, or it is 0.
@@ -236,17 +238,27 @@ Messages flow in this order:
 7. The solver and the coordinator exchange `JobRequest` and `Job` until
    `Shutdown`.
 
+The first `Configure` starts the session.
+In a version 3 session, the coordinator may send `Configure` again after `Ready`.
+A later `Configure` resets the beta ladder defaults and changes nothing else.
+The solver sends no `Ready` and no `JobRequest` for it.
+The solver keeps the `queue_depth`, the timers, and the `backend_toml` of the first `Configure`.
+A coordinator must not send a later `Configure` in a version 2 session.
+See [Beta ladder](#beta-ladder).
+
 `Hello.capabilities` holds the protocol version, identity enums, limits, and supported features.
 A solver speaks one protocol version and states it in `Hello.capabilities.protocol_version`.
 This release speaks version 3.
 A coordinator supports version 2 and version 3.
 It sends `Welcome` with the version that the solver stated, and it uses that version for the whole session.
-A Rust solver rejects any other welcome version with `ConfigInvalid`, exit code 64.
-A v1 peer cannot complete this handshake.
+No version before version 2 is supported.
+A coordinator that gets any other version in `Hello` sends `Welcome` with the latest version that it supports.
+When a `Welcome` has a version other than the version of the solver, the solver sends `Fatal` with exit code 64, and then exits with code 64.
+This rule ends every session in which the two sides have no common version.
 The package name remains `quip.v1`.
 
-Version 3 adds the beta ladder fields to version 2 and changes nothing else.
-A coordinator must not send those fields in a version 2 session.
+Version 3 adds two things to version 2: the beta ladder fields, and a later `Configure` that resets the ladder defaults.
+A coordinator must not send those fields, or a later `Configure`, in a version 2 session.
 See the [version 3 upgrade guide](docs/coordinator-upgrade-v3.md) for the rules of a coordinator that supports both versions.
 See the [version 2 upgrade guide](docs/coordinator-upgrade-v2.md) for every field number that version 2 changed.
 
@@ -551,11 +563,19 @@ solver uses the first value that it finds, in this order:
 3. For the range, the range that the solver derives from the coefficients of
    the model. For the schedule, geometric.
 
-A later `Configure` replaces both session defaults. A `Configure` that does
-not set a field removes that default.
+Each `Configure` resets both session defaults. A field that the `Configure`
+does not set returns to the solver default. The new defaults apply to each job
+and each lease that the solver receives after that `Configure`. A lease that
+the solver already admitted keeps its ladder. A ladder that is not valid ends
+the session on a later `Configure` in the same way as on the first.
+
+The beta ladder does not apply to an `IQM_SAMPLE` job. An IQM solver has its
+own configuration, which is a placeholder in this release.
 
 Every version 3 solver gets the range. A solver that has no beta ladder, such
-as a quantum processing unit, ignores the range.
+as a quantum processing unit, checks the range and the schedule, and then
+ignores a valid range. Every version 3 solver then gives the same answer to a
+ladder that is not valid.
 
 A linear schedule needs a solver that lists `linear-schedule`, and a geometric
 schedule needs no feature.
@@ -746,7 +766,7 @@ The session adds the offset for a lease salt (FAM-52) and never for an explicit 
 
 An explicit job reaches the binding checks in this order:
 
-1. The plain checks (G9): parse, shape, size, model limits, and warm start.
+1. The plain checks (G9): parse, shape, size, model limits, warm start, and beta ladder.
 2. A binding with no descriptor, or a pair that `support_code` gives code 5 or 6, takes the generic tier (FAM-65, FAM-69).
 3. Codes 7, 8, 9, and 10, then the bounds code 13 and the instance codes 15 and 16, in the order of FAM-65.
 4. The `max_reads` check.
@@ -1005,6 +1025,22 @@ A solver is conformant when all of these hold:
   solver must reject the job with `UNSUPPORTED_KIND`.
 - Every session sends one `ISING_GENERATE` lease. A solver that does not list
   the kind must reject it with `UNSUPPORTED_KIND`.
+- A version 3 session gets the beta ladder cases. The driver sends a later
+  `Configure` with a range, then five jobs, then one more `Configure` that
+  clears the range. A version 2 session gets none of these messages. The
+  table shows the answer that each job needs.
+
+  | Job | Required answer |
+  |---|---|
+  | No ladder field, so the session default applies | `Result` |
+  | A valid range and a geometric schedule | `Result` |
+  | A linear schedule | `Result` when the solver lists `linear-schedule`. `Reject` with `MALFORMED` otherwise. |
+  | A range whose `cold` end is below `hot` | `Reject` with `MALFORMED` |
+  | An unknown schedule value | `Reject` with `MALFORMED` |
+
+  A `JobRequest` in answer to a later `Configure` fails the credit count.
+- The driver cannot see which ladder a session solver ran, because a `Result`
+  does not report it. The `--solve` gate checks the ladder itself.
 - A solver whose final `Status` has `limit_reached` set to `true` refuses the
   next job with `OVERLOADED`. The driver sends a `Ping` after every other job
   of its walk. When the answering `Status` has `limit_reached`, the driver sends
