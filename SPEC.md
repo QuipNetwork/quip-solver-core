@@ -1105,7 +1105,7 @@ Release `0.0.2-rc3` uses protocol version 2 and breaks the v1 wire contract.
 The protobuf package remains `quip.v1`.
 The retired field numbers remain reserved.
 
-Release `0.0.18-rc1` uses protocol version 3, which adds the beta ladder fields.
+Release `0.0.18-rc2` uses protocol version 3, which adds the beta ladder fields.
 A coordinator supports versions 2 and 3 during the change, so a version 2 solver keeps working.
 A version 3 solver needs a coordinator that supports version 3.
 Update the coordinator before the solvers.
