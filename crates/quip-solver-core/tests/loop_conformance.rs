@@ -5,9 +5,9 @@
 
 use quip_proto::v1::{CalibrateOutcome, RejectReason};
 use quip_solver_conformance::driver::{
-    drive_miner, drive_miner_bad_welcome, drive_miner_close_after_welcome,
-    drive_miner_close_before_welcome, drive_miner_one_job, drive_miner_unlisted_calibrate,
-    drive_miner_with_args, DriverReport,
+    drive_miner, drive_miner_bad_configure, drive_miner_bad_welcome,
+    drive_miner_close_after_welcome, drive_miner_close_before_welcome, drive_miner_one_job,
+    drive_miner_unlisted_calibrate, drive_miner_with_args, DriverReport,
 };
 mod common;
 
@@ -206,6 +206,18 @@ async fn a_bad_welcome_is_explained_then_exits_config_invalid() {
         "a conformant miner sends Fatal before exiting ConfigInvalid: {report:?}"
     );
     assert!(report.bad_welcome_conformant(), "{report:?}");
+}
+
+/// A `Configure` range the solver cannot build a ladder from ends the session
+/// with a reason, before `Ready`.
+#[tokio::test]
+async fn a_bad_configure_is_explained_then_exits_config_invalid() {
+    let bin = example_bin("mock_sampler_miner")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket("bad-configure");
+    let report = drive_miner_bad_configure(&bin, &format!("unix://{socket}")).await;
+    assert!(report.bad_configure_conformant(), "{report:?}");
 }
 
 /// A coordinator that vanishes mid-session is not a clean end.

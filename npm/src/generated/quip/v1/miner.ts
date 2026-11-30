@@ -729,6 +729,11 @@ export interface Welcome {
   protocolVersion: number;
 }
 
+/**
+ * The first Configure starts the session. In a version 3 session a later one
+ * resets the two beta ladder defaults and changes nothing else: the solver
+ * sends no second Ready, and keeps fields 1 to 5 of the first.
+ */
 export interface Configure {
   queueDepth: number;
   idleTimeoutS: number;

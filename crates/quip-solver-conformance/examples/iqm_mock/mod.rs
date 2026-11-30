@@ -38,6 +38,8 @@ fn solve(input: &[u8], energy_offset: i64) -> Result<Value, String> {
         || p.j.len() != p.edges.len()
         || p.num_reads == 0
         || p.sweeps_per_beta == 0
+        || p.beta_range
+            .is_some_and(|(hot, cold)| !(hot > 0.0 && cold >= hot))
         || p.options.is_some_and(|o| !o.is_empty())
     {
         return Err("malformed IQM problem".into());

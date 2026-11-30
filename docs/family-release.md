@@ -111,8 +111,9 @@ FAM-72 says that a coordinator never sends a family lease to a session that did 
 
 ## Version 2 negotiation
 
-The release is additive on protocol version 2.
-`protocol_version` stays 2.
+The family release is additive on protocol version 2.
+It did not change `protocol_version`.
+The later change to version 3 adds the beta ladder fields and a later `Configure` that resets them, as [the version 3 upgrade guide](coordinator-upgrade-v3.md) describes.
 [The coordinator upgrade guide](coordinator-upgrade-v2.md) covers version 2 itself.
 This release adds three things to the wire.
 The `Capabilities` message gains `generated_families` and `accepted_families`.
@@ -129,7 +130,7 @@ These tests prove it.
 |---|---|
 | Old encodings of `Capabilities`, `Hello`, `Job`, `Lease`, `Reject`, and `Result` keep their meaning | `crates/quip-proto/tests/family_wire.rs`, the `old_*_bytes_keep_their_meaning` tests |
 | A lease with the new tags keeps its legacy fields | `crates/quip-proto/tests/family_wire.rs`, `a_lease_with_tags_8_and_9_keeps_its_legacy_fields` |
-| The protocol version is still 2 | `crates/quip-solver-conformance/tests/golden_wire.rs`, `protocol_version_stays_two` |
+| The families add no protocol version of their own | `crates/quip-solver-conformance/tests/golden_wire.rs`, `protocol_version_is_three` |
 | The wire encodings and enum numbers match the production fixture | `golden_wire.rs`, `canonical_encodings_match_the_fixture` and `enum_numbers_match_the_fixture` |
 | Legacy leases and legacy rejects give the pinned results in a live session | `crates/quip-solver-core/tests/family_session.rs`, `legacy_lease_results_are_pinned` and `legacy_reject_reasons_are_pinned` |
 | A solver that lists no family declares nothing | `crates/quip-solver-core/tests/family_capabilities.rs`, `the_generic_declaration_lists_nothing` |

@@ -14,6 +14,16 @@ pub const PROTOCOL_VERSION: u32 = 3;
 /// sends them in a version 2 session.
 pub const COORDINATOR_PROTOCOL_VERSIONS: [u32; 2] = [2, PROTOCOL_VERSION];
 
+/// True when a session on `protocol_version` carries the beta ladder fields
+/// and a later `Configure`. A coordinator checks this before it sets
+/// `beta_range` or `beta_schedule`, or sends a second `Configure`: a version 2
+/// solver drops the fields unread and starts the session again on each
+/// `Configure`.
+#[must_use]
+pub const fn supports_beta_ladder(protocol_version: u32) -> bool {
+    protocol_version >= 3
+}
+
 /// Errors from building a `Hello` or validating a `Welcome`.
 ///
 /// `Copy`, because the session loop both reports one of these and derives the
@@ -269,6 +279,12 @@ mod tests {
         assert_eq!(cfg.idle_timeout_s, 300);
         assert_eq!(cfg.heartbeat_s, 15);
         assert_eq!(cfg.reconnect_window_s, 60);
+    }
+
+    #[test]
+    fn only_version_three_sessions_carry_the_beta_ladder() {
+        assert!(!supports_beta_ladder(2));
+        assert!(supports_beta_ladder(PROTOCOL_VERSION));
     }
 
     #[test]

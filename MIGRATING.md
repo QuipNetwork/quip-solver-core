@@ -194,7 +194,6 @@ Node `i` uses bit `i % 8` of byte `i / 8`, lowest bit first.
 Bit 1 means +1. Bit 0 means `-1`.
 Require `ceil(num_nodes / 8)` bytes and zero padding bits.
 Use `encode_spins_packed` and `decode_spins_packed` for this field.
-The Python wheel's `encode_spins` and `decode_spins` still use one byte per spin.
 The C sampling callback still emits one `int8_t` per spin, and the Rust session packs the wire output.
 
 The Rust session advertises `I32` plus its coefficient type's encoding and the default lease generator.

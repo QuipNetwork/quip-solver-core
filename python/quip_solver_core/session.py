@@ -1,3 +1,4 @@
+import math
 import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
@@ -8,6 +9,9 @@ from quip_solver_core._core import families
 
 # Protocol version this SDK speaks. Welcome.protocol_version must equal this.
 PROTOCOL_VERSION = 3
+
+# Feature string of a solver whose beta ladder can be linear.
+LINEAR_SCHEDULE_FEATURE = "linear-schedule"
 
 # Stable lowercase names for the wire identity enums. The strings are the
 # quip_protocol::session maps (backend_name / algorithm_name).
@@ -156,6 +160,37 @@ def check_welcome(welcome: miner_pb2.Welcome) -> None:
     version = welcome.protocol_version
     if version != PROTOCOL_VERSION:
         raise BadWelcome(version)
+
+
+def check_beta_ladder(
+    message: miner_pb2.Configure | miner_pb2.IsingProblem,
+    features: Iterable[str] = (),
+) -> None:
+    """Reject a beta range or a beta schedule that is not valid.
+
+    ``message`` is a ``Configure`` or an ``IsingProblem``. Both carry the
+    fields ``beta_range`` and ``beta_schedule``. Raises ``ValueError``. The
+    caller answers it with ``Fatal`` and exit code 64 for a ``Configure``, and
+    with ``Reject{MALFORMED}`` for a job. A solver that builds no ladder still
+    owes the check, so that a coordinator gets one answer from every solver.
+    """
+    if message.HasField("beta_range"):
+        hot, cold = message.beta_range.hot, message.beta_range.cold
+        if not (math.isfinite(hot) and math.isfinite(cold) and 0 < hot <= cold):
+            raise ValueError(
+                "beta_range needs both ends finite, hot above 0, and cold at least hot"
+            )
+    schedule = message.beta_schedule
+    if schedule == miner_pb2.BETA_SCHEDULE_LINEAR:
+        if LINEAR_SCHEDULE_FEATURE not in features:
+            raise ValueError(
+                f'BETA_SCHEDULE_LINEAR needs a solver that lists "{LINEAR_SCHEDULE_FEATURE}"'
+            )
+    elif schedule not in (
+        miner_pb2.BETA_SCHEDULE_UNSPECIFIED,
+        miner_pb2.BETA_SCHEDULE_GEOMETRIC,
+    ):
+        raise ValueError(f"unknown beta schedule value {schedule}")
 
 
 def num_sweeps_from_toml(backend_toml: str) -> int:

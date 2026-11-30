@@ -295,6 +295,16 @@ fn check_request<S: Sampler<C>, C: Coefficient>(
             "sweeps_per_beta must be at least 1".into(),
         ));
     }
+    // The same rule a session applies to `BetaRange`, through the other door.
+    if let Some((hot, cold)) = p.beta_range {
+        if crate::job::beta_range_ends(&quip_proto::v1::BetaRange { hot, cold }).is_none() {
+            return Err(SolveError::Malformed(
+                "beta_range needs both ends finite, the first above 0, and the second \
+                 at least the first"
+                    .into(),
+            ));
+        }
+    }
     // A binary that does not read the schedule kind would run geometric and
     // report nothing, so a linear request reaches only one that says it can.
     if p.beta_schedule_type == BetaSchedule::Linear

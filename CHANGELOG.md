@@ -5,6 +5,66 @@ This file documents changes to the Quip solver contract.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.0.18-rc2
+
+### Changed
+
+- A later `Configure` in a version 3 session resets the beta ladder defaults
+  and changes nothing else. The solver sends no second `Ready` and no second
+  `JobRequest`, and it keeps the queue depth, the timers, and the backend
+  configuration of the first `Configure`. Before this change, each
+  `Configure` started the session again.
+- `SPEC.md` defines the result of a version mismatch for every solver: the
+  solver sends `Fatal` with exit code 64 and exits with code 64. A coordinator
+  answers an unsupported version with `Welcome` on its latest version.
+- `SPEC.md` states that the beta ladder does not apply to an `IQM_SAMPLE` job.
+- The conformance driver sends the other supported version in its bad
+  `Welcome` case, in place of version 1.
+- `--solve` refuses a `beta_range` whose `hot` end is not greater than 0, or
+  whose `cold` end is below `hot`, with exit code 64. The session already
+  applied this rule. The `--solve` gate has the new case
+  `reversed-beta-range`.
+- `SPEC.md` states that a solver with no beta ladder still checks the range
+  and the schedule.
+- The case ID of FAM-45 is `families-add-no-protocol-version`. It was
+  `protocol-version-stays-2-with-families`.
+
+### Added
+
+- The conformance driver sends the beta ladder cases in a version 3 session.
+  The conformance section of `SPEC.md` lists them.
+  `DriverReport::ladder_conformant` grades them, and `is_conformant` includes
+  that grade. A version 2 session gets none of these messages.
+- `drive_miner_bad_configure` and `DriverReport::bad_configure_conformant`.
+  A solver that gets a `Configure` with a reversed range must send `Fatal`
+  and exit with code 64 before it sends `Ready`.
+- `quip_protocol::session::supports_beta_ladder`: true for a session version
+  that carries the ladder fields and a later `Configure`.
+- `QuipSampleParams.beta_schedule` in the C interface, with the constants
+  `QUIP_BETA_SCHEDULE_GEOMETRIC` and `QUIP_BETA_SCHEDULE_LINEAR`. The field is
+  the last one in the struct. Build a C solver again with the new header.
+  Before this change, a C solver that listed `linear-schedule` got no
+  schedule and ran geometric.
+- `quip_solver_core.session.check_beta_ladder` in the Python package.
+
+### Fixed
+
+- The session exits with code 64 after a bad `Welcome`, a message before
+  `Welcome`, or an invalid `Configure`, even when the coordinator closed the
+  stream before the solver sent `Fatal`. It exited with code 0 in that case.
+- The Python and TypeScript example miners send `Ready` for the first
+  `Configure` only. They now check the beta ladder: a `Configure` that is not
+  valid gives `Fatal` with exit code 64, and a job that is not valid gives
+  `Reject` with `MALFORMED`.
+
+### Removed
+
+- The one-byte spin codec of protocol version 1: `encode_spins`,
+  `decode_spins`, and `WireError::BadSpinByte` in `quip-protocol`, the
+  `wire.encode_spins` and `wire.decode_spins` functions of the Python wheel,
+  and `encodeSpins` and `decodeSpins` in the WASM package. Use the packed
+  codec, which is the layout of `Solution.spins`.
+
 ## 0.0.18-rc1
 
 Protocol version 3. It adds the beta ladder fields, so a coordinator can set

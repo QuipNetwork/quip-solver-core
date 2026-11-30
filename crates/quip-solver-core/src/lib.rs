@@ -622,8 +622,9 @@ pub trait Sampler<C: Coefficient = f64>: Send + Sync + 'static {
     }
 
     /// Apply this backend's configuration from `Configure.backend_toml` — the
-    /// verbatim `config.toml` subsection the coordinator forwards. Called once
-    /// when `Configure` arrives, before any job. Each backend parses against its
+    /// verbatim `config.toml` subsection the coordinator forwards. Called once,
+    /// when the first `Configure` arrives, before any job. A later `Configure`
+    /// resets the ladder defaults only and does not reach the backend. Each backend parses against its
     /// own schema, applies recognized fields (config overrides CLI, see
     /// [`config::config_override`]), and warns on unknown fields
     /// ([`config::warn_unknown_fields`]). Default: no configurable settings (the

@@ -23,8 +23,8 @@ pub enum Algorithm {
 /// a binary that reads it. A binary that does lists
 /// [`LINEAR_SCHEDULE_FEATURE`](crate::LINEAR_SCHEDULE_FEATURE); `--solve`
 /// refuses [`Linear`](Self::Linear) for one that does not, so no kernel
-/// silently stays geometric. Session jobs carry no schedule kind and are always
-/// [`Geometric`](Self::Geometric).
+/// silently stays geometric. A session refuses it the same way, on `Configure`
+/// and on a job.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BetaSchedule {

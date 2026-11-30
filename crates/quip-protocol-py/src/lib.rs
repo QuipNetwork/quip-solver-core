@@ -132,34 +132,6 @@ fn decode_i32_le(b: Vec<u8>) -> PyResult<Vec<i32>> {
     quip_protocol::wire::decode_i32_le(&b).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
-/// Encode spins with one byte per spin (`+1` = `0x01`, `-1` = `0xFF`).
-///
-/// `PyO3` extracts an owned `Vec` from Python.
-#[pyfunction]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "PyO3 extracts owned Vec arguments from Python objects"
-)]
-fn encode_spins(spins: Vec<i8>) -> Vec<u8> {
-    quip_protocol::wire::encode_spins(&spins)
-}
-
-/// Decode one byte per spin (`0x01` = `+1`, `0xFF` = `-1`).
-///
-/// # Errors
-///
-/// Returns a Python `ValueError` when the payload is malformed.
-///
-/// `PyO3` extracts an owned `Vec` from Python.
-#[pyfunction]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "PyO3 extracts owned Vec arguments from Python objects"
-)]
-fn decode_spins(b: Vec<u8>) -> PyResult<Vec<i8>> {
-    quip_protocol::wire::decode_spins(&b).map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
 /// Encode `{-1,+1}` spins to the bit-packed form `Solution.spins` carries.
 ///
 /// `PyO3` extracts an owned `Vec` from Python.
@@ -202,8 +174,6 @@ fn _core(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let wire = PyModule::new(py, "wire")?;
     wire.add_function(wrap_pyfunction!(encode_i32_le, &wire)?)?;
     wire.add_function(wrap_pyfunction!(decode_i32_le, &wire)?)?;
-    wire.add_function(wrap_pyfunction!(encode_spins, &wire)?)?;
-    wire.add_function(wrap_pyfunction!(decode_spins, &wire)?)?;
     wire.add_function(wrap_pyfunction!(encode_spins_packed, &wire)?)?;
     wire.add_function(wrap_pyfunction!(decode_spins_packed, &wire)?)?;
     m.add_submodule(&wire)?;

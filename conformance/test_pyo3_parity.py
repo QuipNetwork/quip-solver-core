@@ -71,9 +71,7 @@ def test_diversity_matches_golden():
     ("encode", "decode", "values"),
     [
         pytest.param(wire.encode_i32_le, wire.decode_i32_le, [1, -2, 3], id="i32"),
-        pytest.param(wire.encode_spins, wire.decode_spins, [1, -1, 1], id="spins"),
         pytest.param(wire.encode_i32_le, wire.decode_i32_le, [], id="i32-empty"),
-        pytest.param(wire.encode_spins, wire.decode_spins, [], id="spins-empty"),
         # i32::MIN / i32::MAX are load-bearing edge values for the LE codec.
         pytest.param(
             wire.encode_i32_le,
@@ -90,13 +88,6 @@ def test_wire_round_trips(encode, decode, values):
 def test_decode_i32_bad_length_raises():
     with pytest.raises(ValueError):
         wire.decode_i32_le(b"\x00\x00\x00")
-
-
-def test_decode_spins_bad_byte_raises():
-    # 0x00 is neither 0x01 (+1) nor 0xFF (-1): the PyO3 wire.decode_spins must
-    # surface WireError::BadSpinByte as a Python ValueError, not silently accept.
-    with pytest.raises(ValueError):
-        wire.decode_spins(b"\x00")
 
 
 def test_packed_spins_round_trip_one_eight_and_nine():
@@ -180,13 +171,14 @@ def test_energy_milli_small_cases(spins, h, j, edges, expected):
 
 
 def test_wire_le32_and_spin_encoding():
-    # Exact little-endian and spin-byte layouts; the round-trip tests above
+    # Exact little-endian and packed-spin layouts; the round-trip tests above
     # would still pass a swapped codec as long as encode/decode agree.
     assert wire.encode_i32_le([-1000, 0, 1000]) == bytes(
         [0x18, 0xFC, 0xFF, 0xFF, 0, 0, 0, 0, 0xE8, 3, 0, 0]
     )
-    assert wire.encode_spins([1, -1, 1]) == bytes([0x01, 0xFF, 0x01])
-    assert wire.decode_spins(bytes([0x01, 0xFF, 0x01])) == [1, -1, 1]
+    spins = [1, -1, -1, -1, -1, -1, -1, 1, -1, 1]
+    assert wire.encode_spins_packed(spins) == bytes([0b1000_0001, 0b10])
+    assert wire.decode_spins_packed(bytes([0b1000_0001, 0b10]), 10) == spins
 
 
 # Python's int(e*1000) is unbounded and even raises OverflowError for very large e;
