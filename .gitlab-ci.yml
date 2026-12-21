@@ -243,9 +243,18 @@ smoke:rust:
         done
       } >> examples/rust/Cargo.toml
     - tail -8 examples/rust/Cargo.toml
-    # No --locked here: the [patch.crates-io] table above is written at run time,
-    # so the resolved graph differs from any lockfile that could be committed.
-    - (cd examples/rust && cargo build --release)
+    # The example commits no lockfile: the [patch.crates-io] table above is
+    # written at run time. Without one, cargo would resolve the newest release
+    # of every dependency on each run, outside the lock the dependency gate
+    # checks. So the workspace's Cargo.lock seeds it instead.
+    # `cargo update --workspace` adds only the example's own package and drops
+    # what it does not use; packages already locked keep their versions. The
+    # check fails if cargo had to resolve anything the workspace lock does not
+    # pin, and the build then runs --locked against the seeded lock.
+    - cp Cargo.lock examples/rust/Cargo.lock
+    - (cd examples/rust && cargo update --workspace)
+    - python3 scripts/check-example-lock.py examples/rust/Cargo.lock Cargo.lock
+    - (cd examples/rust && cargo build --release --locked)
     - ./quip-solver-drive examples/rust/target/release/mock_miner unix:///tmp/rust.sock
     - ./quip-solver-drive --solve examples/rust/target/release/mock_miner
 
