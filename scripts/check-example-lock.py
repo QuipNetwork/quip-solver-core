@@ -27,7 +27,7 @@ def main(seeded_path, root_path):
     pinned = {(p["name"], p["version"], p.get("source")) for p in packages(root_path)}
     sourced = [p for p in packages(seeded_path) if "source" in p]
     extra = sorted(
-        f'{p["name"]} {p["version"]} ({p["source"]})'
+        f"{p['name']} {p['version']} ({p['source']})"
         for p in sourced
         if (p["name"], p["version"], p["source"]) not in pinned
     )
@@ -45,7 +45,9 @@ def main(seeded_path, root_path):
             file=sys.stderr,
         )
         return 1
-    print(f"{seeded_path}: all {len(sourced)} registry and git packages are pinned by {root_path}")
+    print(
+        f"{seeded_path}: all {len(sourced)} registry and git packages are pinned by {root_path}"
+    )
     return 0
 
 
