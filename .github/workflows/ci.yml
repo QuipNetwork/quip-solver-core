@@ -119,6 +119,9 @@ jobs:
       contents: read
       actions: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -159,6 +162,9 @@ jobs:
       contents: read
       actions: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -196,6 +202,9 @@ jobs:
       actions: write
     env:
       RUSTUP_TOOLCHAIN: "1.97.1"
+    defaults:
+      run:
+        shell: bash
     container:
       image: rust:1.97.1
     steps:
@@ -290,6 +299,9 @@ jobs:
       contents: read
       actions: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -370,6 +382,9 @@ jobs:
       contents: read
       actions: read
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -427,6 +442,9 @@ jobs:
       contents: read
       actions: read
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -473,6 +491,9 @@ jobs:
     permissions:
       contents: read
       actions: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: python:3.11
     steps:
@@ -517,6 +538,9 @@ jobs:
       contents: read
       actions: read
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -596,6 +620,9 @@ jobs:
       actions: read
       id-token: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -668,6 +695,9 @@ jobs:
       actions: read
       id-token: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
@@ -726,6 +756,9 @@ jobs:
       contents: read
       id-token: write
       packages: read
+    defaults:
+      run:
+        shell: bash
     container:
       image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
       credentials:
