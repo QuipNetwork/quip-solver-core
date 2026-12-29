@@ -1,0 +1,800 @@
+# Tests, platform wheels, registry publishes, and the GitHub Release.
+# Translated from .gitlab-ci.yml. Linux amd64 jobs use
+# ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6.
+# After a Toolchain rebuild, replace this digest with the one that job prints.
+# GHCR must contain the digest before these jobs can start.
+# The GitLab dependency-gate include is not in this repository, so it is not
+# reproduced here.
+name: CI
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["*"]
+
+permissions: {}
+
+concurrency:
+  group: ci-quip-solver-core-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_HOME: ${{ github.workspace }}/.cargo
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  TOOLCHAIN_IMAGE: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+
+jobs:
+  rust:
+    name: rust
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-rust
+      - name: Test
+        run: make test
+
+  lint:
+    name: lint
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint
+        run: make lint
+
+  docs:
+    name: docs
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-docs
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --workspace --exclude quip-protocol-py
+
+  conformance:
+    name: conformance
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-conformance
+      - name: Proto drift and conformance
+        run: |
+          set -euo pipefail
+          export VIRTUAL_ENV=/opt/venv
+          maturin develop --locked -E dev
+          tmp=$(mktemp -d)
+          python -m grpc_tools.protoc \
+            -I proto \
+            --python_out="$tmp" \
+            --grpc_python_out="$tmp" \
+            proto/quip/v1/miner.proto
+          diff -u python/quip/v1/miner_pb2.py "$tmp/quip/v1/miner_pb2.py"
+          diff -u python/quip/v1/miner_pb2_grpc.py "$tmp/quip/v1/miner_pb2_grpc.py"
+          python -m pytest conformance/ -v
+
+  wasm:
+    name: wasm
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-wasm
+      - name: Build and test the npm package
+        working-directory: npm
+        run: |
+          set -euo pipefail
+          npm ci
+          cp -a src/generated /tmp/generated-committed
+          npm run build:stubs
+          diff -ru /tmp/generated-committed src/generated
+          npm run build
+          npm test
+
+  wheel-linux-arm64:
+    name: wheel-linux-arm64
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, linux, arm64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    env:
+      RUSTUP_TOOLCHAIN: "1.97.1"
+    container:
+      image: rust:1.97.1
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-wheel-arm64
+      - name: Install maturin
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends python3 python3-venv
+          python3 -m venv /opt/wheelenv
+          /opt/wheelenv/bin/pip install --quiet maturin
+      - name: Build and import the wheel
+        run: |
+          set -euo pipefail
+          /opt/wheelenv/bin/maturin build --locked --release --out dist/python
+          /opt/wheelenv/bin/pip install --quiet dist/python/*.whl
+          /opt/wheelenv/bin/python -c "import quip, quip_solver_core; print(quip_solver_core.__file__)"
+      - name: Upload the wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-linux-arm64
+          path: dist/python/*.whl
+          if-no-files-found: error
+
+  wheel-macos-arm64:
+    name: wheel-macos-arm64
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.97.1"
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.10"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-wheel-macos
+      - name: Build and import the wheel
+        run: |
+          set -euo pipefail
+          rm -rf dist/python
+          uv venv --seed --python 3.12 .venv-wheel
+          .venv-wheel/bin/pip install --quiet maturin
+          .venv-wheel/bin/maturin build --locked --release --out dist/python
+          .venv-wheel/bin/pip install --quiet dist/python/*.whl
+          .venv-wheel/bin/python -c "import quip, quip_solver_core; print(quip_solver_core.__file__)"
+      - name: Upload the wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-macos-arm64
+          path: dist/python/*.whl
+          if-no-files-found: error
+
+  validate:
+    name: validate
+    needs: [rust, lint, docs, conformance, wasm]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.rust.result == 'success' &&
+      needs.lint.result == 'success' &&
+      needs.docs.result == 'success' &&
+      needs.conformance.result == 'success' &&
+      needs.wasm.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cargo cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          prefix: cargo-validate
+      - name: Dry-run every publish path
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYPE" = "tag" ]; then
+            python3 scripts/check-release-version.py "$TAG"
+          else
+            echo "Not a tag; skipping the tag and manifest version check."
+          fi
+          make check-release TAG="$TAG"
+          mv dist/quip-solver-clib-*.tar.gz dist/quip-solver-clib-*.tar.gz.sha256 .
+          cargo build --locked -p quip-solver-conformance --bin quip-solver-drive --release
+          cp target/release/quip-solver-drive .
+          mkdir -p artifacts/crates artifacts/python artifacts/npm artifacts/clib artifacts/drive
+          cp target/package/*.crate artifacts/crates/
+          cp dist/python/*.whl dist/python/*.tar.gz artifacts/python/
+          cp npm/*.tgz artifacts/npm/
+          cp quip-solver-clib-* artifacts/clib/
+          cp quip-solver-drive artifacts/drive/
+      - name: Upload crate packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crates
+          path: artifacts/crates/
+          if-no-files-found: error
+      - name: Upload Python distributions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: artifacts/python/
+          if-no-files-found: error
+      - name: Upload the npm tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-pack
+          path: artifacts/npm/
+          if-no-files-found: error
+      - name: Upload the C library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clib
+          path: artifacts/clib/
+          if-no-files-found: error
+      - name: Upload quip-solver-drive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: solver-drive
+          path: artifacts/drive/quip-solver-drive
+          if-no-files-found: error
+
+  smoke-rust:
+    name: smoke-rust
+    needs: [validate]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.validate.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download crate packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: crates
+          path: incoming/crates
+      - name: Download quip-solver-drive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solver-drive
+          path: incoming/drive
+      - name: Build the sample against the packaged crates
+        run: |
+          set -euo pipefail
+          find incoming/drive -type f -name quip-solver-drive -exec cp {} ./quip-solver-drive \;
+          chmod +x ./quip-solver-drive
+          mkdir -p /opt/pkg target/package
+          find incoming/crates -type f -name '*.crate' -exec cp {} target/package/ \;
+          for f in target/package/*.crate; do
+            tar xzf "$f" -C /opt/pkg
+          done
+          {
+            echo
+            echo '[patch.crates-io]'
+            for d in /opt/pkg/*/; do
+              base=$(basename "${d%/}")
+              name=$(printf '%s' "$base" | sed -E 's/-[0-9]+\.[0-9]+\.[0-9]+.*$//')
+              printf '%s = { path = "%s" }\n' "$name" "${d%/}"
+            done
+          } >> examples/rust/Cargo.toml
+          (cd examples/rust && cargo build --release)
+          ./quip-solver-drive examples/rust/target/release/mock_miner unix:///tmp/rust.sock
+          ./quip-solver-drive --solve examples/rust/target/release/mock_miner
+
+  smoke-cpp:
+    name: smoke-cpp
+    needs: [validate]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.validate.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the C library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clib
+          path: incoming/clib
+      - name: Download quip-solver-drive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solver-drive
+          path: incoming/drive
+      - name: Compile the sample against the released library
+        run: |
+          set -euo pipefail
+          find incoming/drive -type f -name quip-solver-drive -exec cp {} ./quip-solver-drive \;
+          chmod +x ./quip-solver-drive
+          find incoming/clib -type f -name 'quip-solver-clib-*.tar.gz' -exec cp {} . \;
+          mkdir -p /opt/clib
+          tar xzf quip-solver-clib-*.tar.gz -C /opt/clib
+          g++ -std=c++17 -O2 -Wall -Wextra -I/opt/clib/include examples/cpp/mock_miner.cpp \
+            -o /tmp/mock_miner_cpp -L/opt/clib -Wl,-rpath,/opt/clib -lquip_solver_c -lpthread -ldl -lm
+          ./quip-solver-drive /tmp/mock_miner_cpp unix:///tmp/cpp.sock
+          ./quip-solver-drive --solve /tmp/mock_miner_cpp
+
+  smoke-python:
+    name: smoke-python
+    needs: [validate]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.validate.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    container:
+      image: python:3.11
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download Python distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: dist/python
+      - name: Download quip-solver-drive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solver-drive
+          path: incoming/drive
+      - name: Install the wheel and run the sample
+        run: |
+          set -euo pipefail
+          find incoming/drive -type f -name quip-solver-drive -exec cp {} ./quip-solver-drive \;
+          chmod +x ./quip-solver-drive
+          python -m venv /opt/venv
+          /opt/venv/bin/pip install --quiet dist/python/*.whl
+          /opt/venv/bin/python -c "import quip_solver_core; print('quip_solver_core from', quip_solver_core.__file__)"
+          printf '#!/bin/sh\nexec /opt/venv/bin/python %s/examples/python/mock_miner.py "$@"\n' "$PWD" > /tmp/py_miner
+          chmod +x /tmp/py_miner
+          ./quip-solver-drive /tmp/py_miner unix:///tmp/python.sock
+          ./quip-solver-drive --solve /tmp/py_miner
+
+  smoke-typescript:
+    name: smoke-typescript
+    needs: [validate]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.validate.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the npm tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-pack
+          path: incoming/npm
+      - name: Download quip-solver-drive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: solver-drive
+          path: incoming/drive
+      - name: Install the packed tarball and run the sample
+        run: |
+          set -euo pipefail
+          find incoming/drive -type f -name quip-solver-drive -exec cp {} ./quip-solver-drive \;
+          chmod +x ./quip-solver-drive
+          mkdir -p npm
+          find incoming/npm -type f -name '*.tgz' -exec cp {} npm/ \;
+          mkdir -p /opt/ts
+          cp -a examples/typescript/src examples/typescript/tsconfig.json examples/typescript/package.json /opt/ts/
+          cd /opt/ts
+          npm install "$GITHUB_WORKSPACE"/npm/quip.network-quip-solver-core-*.tgz
+          npm install
+          npx tsc
+          printf '#!/bin/sh\nexec node /opt/ts/dist/mock_miner.js "$@"\n' > /tmp/ts_miner
+          chmod +x /tmp/ts_miner
+          cd "$GITHUB_WORKSPACE"
+          ./quip-solver-drive /tmp/ts_miner unix:///tmp/typescript.sock
+          ./quip-solver-drive --solve /tmp/ts_miner
+
+  tag-guard:
+    name: tag-guard
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Reject a tag that is not a release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Tag '${TAG}' does not match v<major>.<minor>.<patch>[-<prerelease>], so no release job runs."
+            echo "Delete the tag, then push one shaped like v0.0.1 or v0.0.1-rc2."
+            exit 1
+          fi
+
+  release-npm:
+    name: release-npm
+    needs: [tag-guard, validate, smoke-rust, smoke-cpp, smoke-python, smoke-typescript]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.tag-guard.result == 'success' &&
+      needs.validate.result == 'success' &&
+      needs.smoke-rust.result == 'success' &&
+      needs.smoke-cpp.result == 'success' &&
+      needs.smoke-python.result == 'success' &&
+      needs.smoke-typescript.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    environment: npm
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download the npm tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-pack
+          path: incoming/npm
+      - name: Publish the packed tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          require_min() {
+            what="$1"
+            have="$2"
+            want="$3"
+            lowest=$(printf '%s\n%s\n' "$want" "$have" | sort -V | head -n1)
+            if [ "$lowest" != "$want" ]; then
+              echo "${what} ${have} is below the ${want} that npm trusted publishing requires." >&2
+              exit 1
+            fi
+          }
+          node_have=$(node --version)
+          npm_have=$(npm --version)
+          echo "node ${node_have}, npm ${npm_have}"
+          require_min node "${node_have#v}" 22.14.0
+          require_min npm "$npm_have" 11.5.1
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "id-token: write is required for npm trusted publishing" >&2
+            exit 1
+          fi
+          set -- incoming/npm/quip.network-quip-solver-core-*.tgz
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+            echo "expected exactly one packed tarball, found: $*" >&2
+            exit 1
+          fi
+          version="${TAG#v}"
+          case "$version" in
+            *-*) dist_tag="next" ;;
+            *) dist_tag="latest" ;;
+          esac
+          echo "version ${version} publishes under dist-tag ${dist_tag}"
+          npm publish "$1" --tag "$dist_tag" --no-provenance
+
+  release-pypi:
+    name: release-pypi
+    needs: [tag-guard, validate, wheel-linux-arm64, wheel-macos-arm64, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, release-npm]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.tag-guard.result == 'success' &&
+      needs.validate.result == 'success' &&
+      needs.wheel-linux-arm64.result == 'success' &&
+      needs.wheel-macos-arm64.result == 'success' &&
+      needs.smoke-rust.result == 'success' &&
+      needs.smoke-cpp.result == 'success' &&
+      needs.smoke-python.result == 'success' &&
+      needs.smoke-typescript.result == 'success' &&
+      needs.release-npm.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    environment: pypi
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download the amd64 distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: incoming/python
+      - name: Download the arm64 wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-linux-arm64
+          path: incoming/arm64
+      - name: Download the macOS wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-macos-arm64
+          path: incoming/macos
+      - name: Check the distributions
+        run: |
+          set -euo pipefail
+          mkdir -p dist/python
+          find incoming -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} dist/python/ \;
+          ls -la dist/python
+          twine check dist/python/*
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/python
+          skip-existing: true
+          verbose: true
+          attestations: false
+
+  release-crates:
+    name: release-crates
+    needs: [tag-guard, validate, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, release-npm, release-pypi]
+    if: >-
+      always() &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.tag-guard.result == 'success' &&
+      needs.validate.result == 'success' &&
+      needs.smoke-rust.result == 'success' &&
+      needs.smoke-cpp.result == 'success' &&
+      needs.smoke-python.result == 'success' &&
+      needs.smoke-typescript.result == 'success' &&
+      needs.release-npm.result == 'success' &&
+      needs.release-pypi.result == 'success'
+    runs-on: [self-hosted, linux, amd64, docker]
+    timeout-minutes: 30
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    container:
+      image: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Publish to crates.io
+        run: |
+          set -euo pipefail
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "id-token: write is required for crates.io trusted publishing" >&2
+            exit 1
+          fi
+          CRATES_IO_ID_TOKEN=$(curl --fail --silent --show-error \
+            --header "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=crates.io" | jq -r '.value')
+          export CRATES_IO_ID_TOKEN
+          CARGO_REGISTRY_TOKEN=$(bash scripts/exchange-crates-token.sh)
+          export CARGO_REGISTRY_TOKEN
+          cargo publish --locked --workspace
+
+  release:
+    name: release
+    needs: [release-npm, release-pypi, release-crates, validate]
+    if: >-
+      always() &&
+      needs.release-npm.result == 'success' &&
+      needs.release-pypi.result == 'success' &&
+      needs.release-crates.result == 'success' &&
+      needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download the C library
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clib
+          path: clib
+      - name: Verify the checksum
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd clib
+          sha256sum -c quip-solver-clib-*.tar.gz.sha256
+          {
+            echo "Quip solver contract ${TAG}."
+            echo
+            echo "| Artifact | Where |"
+            echo "| -- | -- |"
+            echo "| \`quip-solver-core\`, \`quip-protocol\`, \`ising-generators\`, \`quip-proto\`, \`quip-solver-conformance\` | crates.io |"
+            echo "| \`quip-solver-core\` wheel | PyPI |"
+            echo "| \`@quip.network/quip-solver-core\` | npm |"
+            echo "| \`libquip_solver_c\` plus \`quip_solver.h\` | attached |"
+            echo
+            echo "See CHANGELOG.md for the changes in this version, and examples/ for a conformant sample solver in Rust, C++, Python, and TypeScript."
+          } > "$GITHUB_WORKSPACE/release.md"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          name: Quip solver contract ${{ github.ref_name }}
+          body_path: release.md
+          files: clib/*
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
