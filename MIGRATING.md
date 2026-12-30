@@ -232,7 +232,7 @@ Before:
 
 ```toml
 [dependencies]
-quip-miner-core = { git = "https://gitlab.com/quip.network/quip-protocol.git", tag = "<tag>" }
+quip-miner-core = { git = "https://github.com/QuipNetwork/quip-protocol.git", tag = "<tag>" }
 ```
 
 After:
