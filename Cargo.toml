@@ -17,7 +17,7 @@ default-members = [
 version = "0.0.16-rc2"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://gitlab.com/quip.network/quip-solver-core"
+repository = "https://github.com/QuipNetwork/quip-solver-core"
 homepage = "https://quip.network"
 readme = "README.md"
 

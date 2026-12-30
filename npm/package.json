@@ -6,7 +6,7 @@
   "homepage": "https://quip.network",
   "repository": {
     "type": "git",
-    "url": "git+https://gitlab.com/quip.network/quip-solver-core.git"
+    "url": "git+https://github.com/QuipNetwork/quip-solver-core.git"
   },
   "keywords": [
     "quip",
