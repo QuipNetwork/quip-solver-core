@@ -424,7 +424,10 @@ jobs:
               printf '%s = { path = "%s" }\n' "$name" "${d%/}"
             done
           } >> examples/rust/Cargo.toml
-          (cd examples/rust && cargo build --release)
+          cp Cargo.lock examples/rust/Cargo.lock
+          (cd examples/rust && cargo update --workspace)
+          python3 scripts/check-example-lock.py examples/rust/Cargo.lock Cargo.lock
+          (cd examples/rust && cargo build --release --locked)
           ./quip-solver-drive examples/rust/target/release/mock_miner unix:///tmp/rust.sock
           ./quip-solver-drive --solve examples/rust/target/release/mock_miner
 
@@ -751,7 +754,7 @@ jobs:
       needs.release-pypi.result == 'success'
     runs-on: [self-hosted, linux, amd64, docker]
     timeout-minutes: 30
-    environment: crates-io
+    environment: crates
     permissions:
       contents: read
       id-token: write
