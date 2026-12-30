@@ -12,7 +12,7 @@ requires-python = ">=3.11"
 dependencies = ["grpcio>=1.82.1", "protobuf>=7.35.1,<8"]
 
 [project.urls]
-Repository = "https://gitlab.com/quip.network/quip-solver-core"
+Repository = "https://github.com/QuipNetwork/quip-solver-core"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0,<9", "pytest-asyncio>=0.23.0", "numpy>=1.24", "blake3>=1.0.5"]

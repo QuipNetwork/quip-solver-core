@@ -35,7 +35,7 @@ RESPONSE=$(jq -n '{jwt: env.CRATES_IO_ID_TOKEN}' | curl --fail-with-body --silen
     --retry 3 \
     -X POST 'https://crates.io/api/v1/trusted_publishing/tokens' \
     -H 'Content-Type: application/json' \
-    -H 'User-Agent: quip-solver-core release pipeline (https://gitlab.com/quip.network/quip-solver-core)' \
+    -H 'User-Agent: quip-solver-core release pipeline (https://github.com/QuipNetwork/quip-solver-core)' \
     --data @-) || {
     echo "crates.io rejected the OIDC exchange. Check that a Trusted Publisher is registered for every crate." >&2
     echo "Response: ${RESPONSE:-<none>}" >&2
