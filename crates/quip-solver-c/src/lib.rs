@@ -18,8 +18,8 @@ use std::str::Utf8Error;
 use clap::Parser;
 use quip_solver_core::adapt::AdaptBounds;
 use quip_solver_core::{
-    run_code, BackendIdentity, CommonArgs, ExitCode, IsingGraph, OpenError, SampleError,
-    SampleParams, Sampler, SamplerResult,
+    run_code, BackendIdentity, BetaSchedule, CommonArgs, ExitCode, IsingGraph, OpenError,
+    SampleError, SampleParams, Sampler, SamplerResult,
 };
 
 /// The sampling callback ran to completion.
@@ -30,6 +30,11 @@ pub const QUIP_SAMPLE_CAPACITY: i32 = 1;
 pub const QUIP_SAMPLE_DEVICE_BUSY: i32 = 2;
 /// The device needs a restart. The session sends `Fatal` and ends.
 pub const QUIP_SAMPLE_DEVICE_FAULT: i32 = 3;
+
+/// `QuipSampleParams.beta_schedule`: log-spaced rungs.
+pub const QUIP_BETA_SCHEDULE_GEOMETRIC: i32 = 0;
+/// `QuipSampleParams.beta_schedule`: evenly spaced rungs.
+pub const QUIP_BETA_SCHEDULE_LINEAR: i32 = 1;
 
 /// [`quip_energy_milli`] wrote the energy to its out-parameter.
 pub const QUIP_ENERGY_OK: i32 = 0;
@@ -80,6 +85,10 @@ pub struct QuipSampleParams {
     pub beta_max: f64,
     /// Deterministic seed for this job.
     pub seed: u64,
+    /// Shape of the beta ladder: [`QUIP_BETA_SCHEDULE_GEOMETRIC`] or
+    /// [`QUIP_BETA_SCHEDULE_LINEAR`]. Linear arrives only at a solver that
+    /// lists `linear-schedule` in its features.
+    pub beta_schedule: i32,
 }
 
 /// Emits one solution from inside the sampling callback.
@@ -388,6 +397,10 @@ impl Sampler for CSampler {
             beta_min,
             beta_max,
             seed: params.seed,
+            beta_schedule: match params.schedule {
+                BetaSchedule::Geometric => QUIP_BETA_SCHEDULE_GEOMETRIC,
+                BetaSchedule::Linear => QUIP_BETA_SCHEDULE_LINEAR,
+            },
         };
         let mut sink = Sink {
             results: Vec::with_capacity(params.num_reads),

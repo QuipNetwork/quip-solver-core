@@ -3,7 +3,26 @@
 use quip_proto::v1::{Algorithm, Backend, Capabilities, Configure, Hello, Welcome};
 
 /// Protocol version this SDK speaks. `Welcome.protocol_version` must equal this.
-pub const PROTOCOL_VERSION: u32 = 2;
+///
+/// Version 3 adds the beta ladder fields: `beta_range` and `beta_schedule` on
+/// `Configure` and `IsingProblem`.
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Protocol versions a coordinator accepts in `Hello.capabilities`. A solver
+/// speaks one version, and the coordinator answers with that version in
+/// `Welcome`. Version 2 has no beta ladder fields, so a coordinator never
+/// sends them in a version 2 session.
+pub const COORDINATOR_PROTOCOL_VERSIONS: [u32; 2] = [2, PROTOCOL_VERSION];
+
+/// True when a session on `protocol_version` carries the beta ladder fields
+/// and a later `Configure`. A coordinator checks this before it sets
+/// `beta_range` or `beta_schedule`, or sends a second `Configure`: a version 2
+/// solver drops the fields unread and starts the session again on each
+/// `Configure`.
+#[must_use]
+pub const fn supports_beta_ladder(protocol_version: u32) -> bool {
+    protocol_version >= 3
+}
 
 /// Errors from building a `Hello` or validating a `Welcome`.
 ///
@@ -252,6 +271,8 @@ mod tests {
             heartbeat_s: 0,
             reconnect_window_s: 0,
             backend_toml: String::new(),
+            beta_range: None,
+            beta_schedule: 0,
         };
         let cfg = SessionConfig::from_configure("cpu-0".into(), &c);
         assert_eq!(cfg.queue_depth, 3);
@@ -261,23 +282,27 @@ mod tests {
     }
 
     #[test]
-    fn welcome_rejects_non_v2_protocol_version() {
+    fn only_version_three_sessions_carry_the_beta_ladder() {
+        assert!(!supports_beta_ladder(2));
+        assert!(supports_beta_ladder(PROTOCOL_VERSION));
+    }
+
+    #[test]
+    fn welcome_rejects_every_version_but_the_current_one() {
         assert!(check_welcome(&Welcome {
-            protocol_version: 2
+            protocol_version: PROTOCOL_VERSION
         })
         .is_ok());
-        assert_eq!(
-            check_welcome(&Welcome {
-                protocol_version: 1
-            }),
-            Err(SessionError::BadWelcome(1))
-        );
-        assert_eq!(
-            check_welcome(&Welcome {
-                protocol_version: 0
-            }),
-            Err(SessionError::BadWelcome(0))
-        );
+        // The previous version is refused too: a solver speaks one version,
+        // and the coordinator is the side that supports both.
+        for other in [0, 1, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1] {
+            assert_eq!(
+                check_welcome(&Welcome {
+                    protocol_version: other
+                }),
+                Err(SessionError::BadWelcome(other))
+            );
+        }
     }
 
     #[test]

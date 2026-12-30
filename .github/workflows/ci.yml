@@ -751,7 +751,7 @@ jobs:
       needs.release-pypi.result == 'success'
     runs-on: [self-hosted, linux, amd64, docker]
     timeout-minutes: 30
-    environment: crates-io
+    environment: crates
     permissions:
       contents: read
       id-token: write

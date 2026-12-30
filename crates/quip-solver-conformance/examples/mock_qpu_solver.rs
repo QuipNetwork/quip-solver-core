@@ -65,6 +65,13 @@ fn check(p: &Problem, embed: bool) -> Result<(), Refusal> {
             "num_reads and sweeps_per_beta must be at least 1".into(),
         ));
     }
+    if p.beta_range
+        .is_some_and(|(hot, cold)| !(hot > 0.0 && cold >= hot))
+    {
+        return Err(Malformed(
+            "beta_range needs hot above 0 and cold at least hot".into(),
+        ));
+    }
     match p.beta_schedule_type.as_deref() {
         None | Some("geometric") => {}
         Some(other) => return Err(Malformed(format!("unsupported schedule {other}"))),

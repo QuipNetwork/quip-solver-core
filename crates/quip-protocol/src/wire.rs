@@ -1,12 +1,10 @@
-//! Little-endian i32 and spin-byte wire codecs for Ising payloads.
+//! Little-endian i32 and bit-packed spin wire codecs for Ising payloads.
 
 /// Wire codec errors.
 #[derive(Debug, PartialEq)]
 pub enum WireError {
     /// Byte slice length is not a multiple of 4 (i32 LE).
     BadLength,
-    /// Spin byte was neither `0x01` (+1) nor `0xFF` (−1).
-    BadSpinByte(u8),
     /// Bit-packed spins were not `ceil(num_spins / 8)` bytes long.
     BadPackedLength {
         /// Bytes the spin count requires.
@@ -22,7 +20,6 @@ impl std::fmt::Display for WireError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadLength => write!(f, "byte length is not a multiple of 4"),
-            Self::BadSpinByte(b) => write!(f, "invalid spin byte: 0x{b:02X}"),
             Self::BadPackedLength { expected, got } => {
                 write!(f, "packed spins are {got} bytes, expected {expected}")
             }
@@ -65,42 +62,13 @@ pub fn decode_i32_le(bytes: &[u8]) -> Result<Vec<i32>, WireError> {
         .collect())
 }
 
-/// Encode `{-1,+1}` spins to the one-byte wire form (`0x01`/`0xFF`).
-///
-/// Spins are `{-1,+1}` by contract. The `s > 0` boundary is deliberate: it
-/// matches `scoring::sign` (private to this crate) so a stray `0` maps to
-/// the same spin (`-1`/`0xFF`) in both the wire byte and the energy scorer.
-/// Using `s >= 0` here would encode `0` as `+1` while the scorer treats it as
-/// `-1`, silently disagreeing on a consensus-scored value.
-#[must_use]
-pub fn encode_spins(spins: &[i8]) -> Vec<u8> {
-    spins
-        .iter()
-        .map(|&s| if s > 0 { 0x01u8 } else { 0xFFu8 })
-        .collect()
-}
-
-/// Decode one-byte wire spins (`0x01`/`0xFF`) to `{-1,+1}` `i8` values.
-///
-/// # Errors
-/// Returns [`WireError::BadSpinByte`] for any byte other than `0x01` or `0xFF`.
-pub fn decode_spins(bytes: &[u8]) -> Result<Vec<i8>, WireError> {
-    bytes
-        .iter()
-        .map(|&b| match b {
-            0x01 => Ok(1i8),
-            0xFF => Ok(-1i8),
-            other => Err(WireError::BadSpinByte(other)),
-        })
-        .collect()
-}
-
 /// Encode `{-1,+1}` spins to the bit-packed form `IsingProblem.initial_spins`
 /// carries: spin `i` is bit `i % 8` of byte `i / 8`, LSB first, `1` = +1 and
 /// `0` = −1. Padding bits in the last byte are `0`.
 ///
-/// The `s > 0` boundary matches [`encode_spins`], so a stray `0` maps to −1 in
-/// both forms.
+/// Spins are `{-1,+1}` by contract. The `s > 0` boundary matches
+/// `scoring::sign` (private to this crate), so a stray `0` is −1 both on the
+/// wire and in the energy scorer.
 #[must_use]
 pub fn encode_spins_packed(spins: &[i8]) -> Vec<u8> {
     let mut out = vec![0u8; spins.len().div_ceil(8)];
@@ -176,23 +144,6 @@ mod tests {
     }
 
     #[test]
-    fn spins_codec_bytes_and_zero_sign() {
-        assert_eq!(encode_spins(&[1, -1, 1]), vec![0x01, 0xFF, 0x01]);
-        assert_eq!(decode_spins(&[0x01, 0xFF, 0x01]).unwrap(), vec![1, -1, 1]);
-        assert!(matches!(
-            decode_spins(&[0x00]),
-            Err(WireError::BadSpinByte(0))
-        ));
-        // Spins are {-1,+1} by contract, but a stray 0 must encode consistently
-        // with `scoring::sign` (which maps 0 -> -1, since it uses `s > 0`).
-        // Both now map 0 to the -1 byte, so the wire byte and the energy scorer
-        // agree on a consensus-scored value.
-        assert_eq!(encode_spins(&[0]), vec![0xFF]);
-        assert_eq!(encode_spins(&[]), Vec::<u8>::new());
-        assert_eq!(decode_spins(&[]).unwrap(), Vec::<i8>::new());
-    }
-
-    #[test]
     fn packed_spins_roundtrip() {
         // Spin 0 is bit 0; spins 8 and 9 land in the second byte.
         let spins = [1, -1, -1, -1, -1, -1, -1, 1, -1, 1];
@@ -202,6 +153,8 @@ mod tests {
             spins
         );
         assert_eq!(encode_spins_packed(&[]), Vec::<u8>::new());
+        // A stray 0 is -1, the way `scoring::sign` reads it.
+        assert_eq!(encode_spins_packed(&[0]), vec![0]);
         for n in 0..=17usize {
             let spins: Vec<i8> = (0..n).map(|i| if i % 3 == 0 { 1 } else { -1 }).collect();
             assert_eq!(

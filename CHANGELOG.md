@@ -5,7 +5,211 @@ This file documents changes to the Quip solver contract.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.0.16-rc2
+## 0.0.18
+
+Protocol version 3. It adds the beta ladder fields, so a coordinator can set
+the beta range and the beta schedule for a whole session or for one model. A
+solver built on this release speaks version 3 only. A coordinator supports
+versions 2 and 3, as [the version 3 upgrade guide](docs/coordinator-upgrade-v3.md)
+describes. Update the coordinator before the solvers. The default features do
+not change.
+
+### Added
+
+- `miner.proto`: the message `BetaRange`, with the doubles `hot` and `cold`,
+  in two new fields. `Configure.beta_range`, field 6, is the session default.
+  `IsingProblem.beta_range`, field 18, is the range of one model and overrides
+  the session default. The Rust, Python, and TypeScript bindings include them.
+- `miner.proto`: the enum `BetaSchedule`, with the values
+  `BETA_SCHEDULE_GEOMETRIC` = 1 and `BETA_SCHEDULE_LINEAR` = 2.
+  `Configure.beta_schedule`, field 7, is the session default.
+  `IsingProblem.beta_schedule`, field 19, is the schedule of one model and
+  overrides the session default. An unspecified schedule is geometric. The
+  Rust, Python, and TypeScript bindings include them.
+- The session rejects a job with `MALFORMED` when its range or schedule is not
+  valid. It sends `Fatal` with exit code 64 when the range or schedule in
+  `Configure` is not valid. A range is valid when both ends are finite, `hot`
+  is greater than 0, and `cold` is at least `hot`. A linear schedule is valid
+  for a solver that lists `linear-schedule`.
+- `quip_protocol::session::COORDINATOR_PROTOCOL_VERSIONS`, the versions 2 and 3
+  that a coordinator accepts in `Hello`.
+- `docs/coordinator-upgrade-v3.md`, the rules for a coordinator that supports
+  both versions.
+- The conformance driver sends the beta ladder cases in a version 3 session.
+  The conformance section of `SPEC.md` lists them.
+  `DriverReport::ladder_conformant` grades them, and `is_conformant` includes
+  that grade. A version 2 session gets none of these messages.
+- `drive_miner_bad_configure` and `DriverReport::bad_configure_conformant`.
+  A solver that gets a `Configure` with a reversed range must send `Fatal`
+  and exit with code 64 before it sends `Ready`.
+- `quip_protocol::session::supports_beta_ladder`: true for a session version
+  that carries the ladder fields and a later `Configure`.
+- `QuipSampleParams.beta_schedule` in the C interface, with the constants
+  `QUIP_BETA_SCHEDULE_GEOMETRIC` and `QUIP_BETA_SCHEDULE_LINEAR`. The field is
+  the last one in the struct. Build a C solver again with the new header.
+  Before this change, a C solver that listed `linear-schedule` got no
+  schedule and ran geometric.
+- `quip_solver_core.session.check_beta_ladder` in the Python package.
+
+### Changed
+
+- `PROTOCOL_VERSION` is 3 in the Rust and Python packages. A solver states
+  version 3 in `Hello.capabilities` and `--capabilities`, and it rejects a
+  `Welcome` that has any other version, version 2 included.
+- The session sets `SampleParams.beta_range` and `SampleParams.schedule` from
+  the new fields. Session jobs and leases had no range and were always
+  geometric before.
+- The conformance driver accepts a solver on version 2 or version 3 and sends
+  `Welcome` with the version of the solver. The family case
+  `hello-protocol-version-2` is now `hello-protocol-version`.
+- The Python and TypeScript example solvers state version 3. They do not read
+  the beta ladder fields.
+- The generated Rust types `Configure` and `IsingProblem` have the new fields
+  `beta_range` and `beta_schedule`. A literal that lists every field needs
+  `beta_range: None` and `beta_schedule: 0`, or `..Default::default()`.
+- A later `Configure` in a version 3 session resets the beta ladder defaults
+  and changes nothing else. The solver sends no second `Ready` and no second
+  `JobRequest`, and it keeps the queue depth, the timers, and the backend
+  configuration of the first `Configure`. Before this change, each
+  `Configure` started the session again.
+- `SPEC.md` defines the result of a version mismatch for every solver: the
+  solver sends `Fatal` with exit code 64 and exits with code 64. A coordinator
+  answers an unsupported version with `Welcome` on its latest version.
+- `SPEC.md` states that the beta ladder does not apply to an `IQM_SAMPLE` job.
+- The conformance driver sends the other supported version in its bad
+  `Welcome` case, in place of version 1.
+- `--solve` refuses a `beta_range` whose `hot` end is not greater than 0, or
+  whose `cold` end is below `hot`, with exit code 64. The session already
+  applied this rule. The `--solve` gate has the new case
+  `reversed-beta-range`.
+- `SPEC.md` states that a solver with no beta ladder still checks the range
+  and the schedule.
+- The case ID of FAM-45 is `families-add-no-protocol-version`. It was
+  `protocol-version-stays-2-with-families`.
+
+### Fixed
+
+- The session exits with code 64 after a bad `Welcome`, a message before
+  `Welcome`, or an invalid `Configure`, even when the coordinator closed the
+  stream before the solver sent `Fatal`. It exited with code 0 in that case.
+- The Python and TypeScript example miners send `Ready` for the first
+  `Configure` only. They now check the beta ladder: a `Configure` that is not
+  valid gives `Fatal` with exit code 64, and a job that is not valid gives
+  `Reject` with `MALFORMED`.
+
+### Removed
+
+- The one-byte spin codec of protocol version 1: `encode_spins`,
+  `decode_spins`, and `WireError::BadSpinByte` in `quip-protocol`, the
+  `wire.encode_spins` and `wire.decode_spins` functions of the Python wheel,
+  and `encodeSpins` and `decodeSpins` in the WASM package. Use the packed
+  codec, which is the layout of `Solution.spins`.
+
+## 0.0.17
+
+### Added
+
+- A Rust solver can decline `ISING_GENERATE` leases. The new `Sampler::accepts_leases`
+  method defaults to `true`. When it returns `false`, the solver lists only
+  `ISING_SAMPLE`, advertises no generators and no generated families, and
+  rejects a lease with `UNSUPPORTED_KIND`.
+- The `--solve` output `sampler` object carries `beta_ladder`, with the `kind`,
+  the `betas` the solve ran, and `reported_by`. `reported_by` is `"sampler"`
+  when the sampler overrides the new `Sampler::beta_ladder` method, and `"sdk"`
+  when the SDK built the ladder from the request. `beta_schedule_type` now
+  equals the reported kind. A solver that lists `linear-schedule` must override
+  the method. The `linear-schedule` conformance case requires
+  `reported_by == "sampler"` and the linear ladder of the request, so a solver
+  that lists the feature and runs another ladder, or reports none of its own,
+  fails it (QUI-1833).
+- A declaration that lists `generated` families is invalid for a sampler that
+  declines leases. It fails with `DeclarationError::GeneratedWithoutLeases`.
+- The conformance driver sends one lease to a solver that does not advertise
+  `ISING_GENERATE`. It expects `Reject` with `UNSUPPORTED_KIND`.
+- `Status` has two typed budget fields: `optional double headroom = 6`, the
+  fraction of the budget still available from `0.0` to `1.0`, and
+  `bool limit_reached = 7`. A Rust solver reports them through the new
+  `Sampler::headroom` method, which returns `Option<Headroom>` and defaults to
+  `None`. The session copies both fields into each `Status` without change, so
+  it never clamps `fraction`. The conformance driver fails a solver that sends
+  a `headroom` outside `0.0..=1.0`. It also fails a solver whose final `Status`
+  reports `limit_reached` and that then accepts the next job instead of
+  refusing it with `OVERLOADED` (QUI-1661).
+- `SPEC.md` section 4 states how `SamplerMeta.device_access_time_us` and
+  `qpu_access_us` differ, how a solver reports the cost of a cancelled or
+  rejected job, and what `headroom` and `limit_reached` mean (QUI-1661).
+- `--solve` accepts an optional `options` object. A solver lists the options it
+  accepts, each with a name and a scalar type, in the new
+  `Capabilities.solve_options` field 20. The field uses the new `SolveOption`
+  and `OptionType` types. `--capabilities`, Hello, and `GetCapabilities` carry
+  it. A Rust solver declares the list with the new `Sampler::solve_options`
+  method, which defaults to none. The SDK exits 64 before sampling when an
+  option is not listed or its value has another type. The sampler reads the
+  checked values from the new `SampleParams::options` field. The conformance
+  gate has the cases `option-valid`, `option-undeclared`, and
+  `option-wrong-type` (QUI-2428).
+- A new job kind, `IQM_SAMPLE = 4`, carries an integer quadratic model in the
+  new `IqmProblem` message, `Job.iqm` field 8. Each variable has an inclusive
+  upper bound and a lower bound of 0. The coefficients use the `IsingProblem`
+  encoding rules. Each `Solution` returns the integer values in the new
+  `values` field 4 (QUI-1663).
+- A Rust solver serves the kind with the new `Sampler::accepts_iqm` and
+  `Sampler::sample_iqm` methods. `accepts_iqm` defaults to `false`, and such a
+  solver rejects an `IQM_SAMPLE` job with `UNSUPPORTED_KIND`. The SDK checks
+  each returned assignment against the bounds and scores it (QUI-1663).
+- `--solve` accepts an IQM form: `"problem": "iqm"` with `bounds`, `h`, `j`,
+  and `edges`. Each read carries `values` in place of `spins`. A solver that
+  does not list `IQM_SAMPLE` refuses the form with exit 64 (QUI-1663).
+- `quip_protocol::scoring` has `iqm_energy_from_milli` and `iqm_energy_milli`.
+  The Python `scoring.iqm_energy_milli` and the WebAssembly `iqmEnergyMilli`
+  expose the second one (QUI-1663).
+- The conformance driver sends one `IQM_SAMPLE` job in every session. It
+  re-scores the values of a solver that lists the kind and checks the bounds.
+  It expects `UNSUPPORTED_KIND` from any other solver. The `--solve` gate has
+  the cases `iqm-solve`, `iqm-bounds-mismatch`, and `iqm-unsupported`
+  (QUI-1663).
+- The protocol has a calibrate exchange. A solver that lists the `calibrate`
+  feature can get a `Calibrate`, `CoordMsg` field 10, after `Topology` and
+  before the first job. It carries the family parameters, the reference
+  instances, and a deadline. The solver answers with one `CalibrateDone`,
+  `MinerMsg` field 10. It reports one of three outcomes, `DONE`, `FAILED`, or
+  `DEADLINE_PASSED`, with an optional summary (QUI-2420).
+- A Rust solver serves the exchange with the new `Sampler::accepts_calibrate`
+  and `Sampler::calibrate` methods. The hook returns a `Calibration`, and the
+  session applies it only when the hook returns before the deadline. A failure
+  or a passed deadline keeps the current tuning, and the session continues. A
+  solver without the feature answers `Calibrate` with outcome failed
+  (QUI-2420).
+- The conformance driver sends one `Calibrate` to a solver that lists
+  `calibrate` and expects exactly one `CalibrateDone` by the deadline. The new
+  `drive_miner_unlisted_calibrate` sends one to a solver without the feature
+  and expects outcome failed (QUI-2420).
+- A solver may refuse an option value of the listed type that it does not
+  support. It exits 64 with a message that names the option and the value, or
+  it runs and warns on stderr. The new `Sampler::check_option` method refuses a
+  value with exit 64. The `option-valid` conformance case passes on a
+  successful run or on exit 64 with a message on stderr (QUI-2428).
+
+### Changed
+
+- The release check no longer reports a license file as missing from the
+  sdist when the file is present.
+- `SPEC.md` section 3 defines the default start of a seeded SA run. When
+  `start_beta_milli` is `0`, the run starts at the midpoint of the beta range
+  in its ladder's spacing, and then descends to `beta_cold`.
+- Every cargo, maturin, and wasm-pack build in CI and the Makefile now uses
+  `--locked`. A build fails if `Cargo.lock` would change. It no longer picks a
+  new set of dependencies. The one exception is `examples/rust`. CI patches it
+  to the unpacked crates at run time, so it has no lockfile.
+
+### Security
+
+- The npm package requires `@grpc/grpc-js` 1.14.7 or later. Versions 1.14.0
+  to 1.14.4 carry GHSA-m9gg-hp2v-232j and GHSA-f596-whhp-79r4. Both affect a
+  grpc-js server, and this package ships a client, but the old range let a
+  consumer resolve to an affected version.
+
+## 0.0.16
 
 ### Added
 
@@ -18,16 +222,6 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `families.generate`, `Instance.digest`, and `Instance.canonical_bytes`
-  release the Python global interpreter lock while they build.
-- With the `std` feature, a `BaseTopology` keeps the ice tile structure of each
-  lattice after the first use, and later salts of the four ice families reuse
-  it. The instances stay byte for byte the same.
-
-## 0.0.16-rc1
-
-### Changed
-
 - The solver contract does not change in this release. Generated instances and
   public Rust paths also stay the same.
 - Shared types and helpers move into leaf modules, which removes the circular
@@ -35,6 +229,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `quip-solver-conformance`, and the Python family oracle.
 - The family vector files carry new source hashes, because the oracle's
   `canonical_json` moved to `conformance/family_oracle/canonical.py`.
+- `families.generate`, `Instance.digest`, and `Instance.canonical_bytes`
+  release the Python global interpreter lock while they build.
+- With the `std` feature, a `BaseTopology` keeps the ice tile structure of each
+  lattice after the first use, and later salts of the four ice families reuse
+  it. The instances stay byte for byte the same.
 
 ## 0.0.15
 

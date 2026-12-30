@@ -176,11 +176,75 @@ async def test_generation_zero_is_never_cancelled():
     assert "result" in kinds
 
 
+def _ladder_job(**ladder) -> miner_pb2.Job:
+    ising = _ising_from_dense([1000, -1000], [500], [(0, 1)])
+    ising.MergeFrom(miner_pb2.IsingProblem(**ladder))
+    return miner_pb2.Job(job_id=b"ladder", kind=miner_pb2.ISING_SAMPLE, ising=ising)
+
+
+BAD_LADDERS = [
+    pytest.param({"beta_range": miner_pb2.BetaRange(hot=4.0, cold=0.5)}, id="reversed"),
+    pytest.param({"beta_range": miner_pb2.BetaRange(hot=0.0, cold=1.0)}, id="zero-hot"),
+    pytest.param(
+        {"beta_range": miner_pb2.BetaRange(hot=1.0, cold=float("inf"))}, id="infinite"
+    ),
+    pytest.param(
+        {"beta_schedule": miner_pb2.BETA_SCHEDULE_LINEAR}, id="linear-unlisted"
+    ),
+    pytest.param({"beta_schedule": 99}, id="unknown-schedule"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ladder", BAD_LADDERS)
+async def test_a_job_with_a_bad_beta_ladder_is_malformed(ladder):
+    written = await _run_job(_ladder_job(**ladder))
+    rejects = [
+        m.reject
+        for m in written
+        if m != "done_writing" and m.WhichOneof("msg") == "reject"
+    ]
+    assert [r.reason for r in rejects] == [miner_pb2.MALFORMED]
+
+
+@pytest.mark.asyncio
+async def test_a_job_with_a_valid_beta_ladder_is_solved():
+    job = _ladder_job(
+        beta_range=miner_pb2.BetaRange(hot=0.5, cold=4.0),
+        beta_schedule=miner_pb2.BETA_SCHEDULE_GEOMETRIC,
+    )
+    kinds = [msg.WhichOneof("msg") for msg in await _run_job(job)]
+    assert "result" in kinds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ladder", BAD_LADDERS)
+async def test_a_configure_with_a_bad_beta_ladder_is_fatal(ladder):
+    call = FakeCall()
+    state = mock_miner.Session("mock-0", call)
+    code = await state.handle(
+        miner_pb2.CoordMsg(configure=miner_pb2.Configure(**ladder))
+    )
+    assert code == mock_miner.ExitCode.CONFIG_INVALID
+    assert call.written[0].fatal.exit_code == 64
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_configure_sends_ready():
+    call = FakeCall()
+    state = mock_miner.Session("mock-0", call)
+    ranged = miner_pb2.Configure(beta_range=miner_pb2.BetaRange(hot=0.5, cold=4.0))
+    for configure in (miner_pb2.Configure(), ranged, miner_pb2.Configure()):
+        assert await state.handle(miner_pb2.CoordMsg(configure=configure)) is None
+    kinds = [msg.WhichOneof("msg") for msg in call.written]
+    assert kinds == ["ready", "job_request"]
+
+
 @pytest.mark.asyncio
 async def test_welcome_and_query_replies():
     call = FakeCall()
     state = mock_miner.Session("mock-0", call)
-    msg = miner_pb2.CoordMsg(welcome=miner_pb2.Welcome(protocol_version=1))
+    msg = miner_pb2.CoordMsg(welcome=miner_pb2.Welcome(protocol_version=2))
     code = await state.handle(msg)
     assert code == mock_miner.ExitCode.CONFIG_INVALID
     assert call.written[0].WhichOneof("msg") == "fatal"
@@ -193,7 +257,7 @@ async def test_welcome_and_query_replies():
     kinds = [msg.WhichOneof("msg") for msg in call.written]
     assert kinds == ["capabilities", "status"]
     caps = call.written[0].capabilities
-    assert caps.protocol_version == 2
+    assert caps.protocol_version == 3
     assert caps.backend == miner_pb2.BACKEND_MOCK
     assert caps.algorithm == miner_pb2.ALGORITHM_SA
     assert list(caps.encodings) == [miner_pb2.COEFFICIENT_ENCODING_I32]
@@ -242,6 +306,28 @@ async def test_rejects_malformed_coefficients(field, value):
     assert [r.reason for r in rejects] == [miner_pb2.MALFORMED]
 
 
+@pytest.mark.asyncio
+async def test_an_iqm_job_is_rejected_as_unsupported():
+    # The mock does not list IQM_SAMPLE, so the conformance walk's IQM job
+    # must draw UNSUPPORTED_KIND and a credit.
+    job = miner_pb2.Job(
+        job_id=b"job-iqm",
+        kind=miner_pb2.IQM_SAMPLE,
+        generation=0,
+        iqm=miner_pb2.IqmProblem(
+            upper_bounds=[3, 1],
+            encoding=miner_pb2.COEFFICIENT_ENCODING_I32,
+            scale=1000,
+            h=bytes(wire.encode_i32_le([1000, -500])),
+            j=bytes(wire.encode_i32_le([250])),
+            edges=miner_pb2.EdgeList(u=[0], v=[1]),
+        ),
+    )
+    written = [msg for msg in await _run_job(job) if msg != "done_writing"]
+    assert [msg.WhichOneof("msg") for msg in written] == ["reject", "job_request"]
+    assert written[0].reject.reason == miner_pb2.UNSUPPORTED_KIND
+
+
 def test_capabilities_flag_prints_lowercase_identity_names():
     proc = subprocess.run(
         [
@@ -259,7 +345,7 @@ def test_capabilities_flag_prints_lowercase_identity_names():
         "supportedKinds": ["ISING_SAMPLE"],
         "maxNodes": 100_000,
         "maxEdges": 1_000_000,
-        "protocolVersion": 2,
+        "protocolVersion": 3,
         "streamWidth": 1,
         "encodings": ["COEFFICIENT_ENCODING_I32"],
         "backend": "mock",
@@ -300,6 +386,10 @@ def test_solve_problem_parses_and_defaults_to_geometric():
         pytest.param({"seed": -1}, None, id="negative-seed"),
         pytest.param({"beta_schedule_type": "cosine"}, None, id="cosine-schedule"),
         pytest.param({"beta_schedule_type": "linear"}, None, id="linear-schedule"),
+        pytest.param({"beta_range": [4.0, 0.5]}, None, id="reversed-range"),
+        pytest.param({"beta_range": [True, True]}, None, id="bool-range"),
+        pytest.param({"beta_range": [1.0, float("inf")]}, None, id="infinite-range"),
+        pytest.param({"beta_range": [1.0]}, None, id="short-range"),
         pytest.param({}, "seed", id="missing-seed"),
     ],
 )

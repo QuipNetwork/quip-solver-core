@@ -579,7 +579,8 @@ Existing tags and enum values must keep their numbers and meanings.
 Reserved numbers and names must stay reserved.
 The package stays `quip.v1`.
 
-**FAM-45.** The session `protocol_version` stays 2 in `Welcome` and `Capabilities`.
+**FAM-45.** A family does not change the session `protocol_version` in `Welcome` and `Capabilities`.
+The family rules are the same in version 2 and in version 3.
 A family revision, the session protocol version, and the chain runtime version are separate numbers.
 A new family revision must not change the session protocol version.
 A change to the session protocol version or the chain runtime version must not change any family revision.
@@ -992,7 +993,7 @@ SC-2 and SC-7 create these cases and checks.
 | FAM-42 | `SC-2:stable-code-values-and-wire-mapping` |
 | FAM-43 | `SC-2:code-phase-lowest-code-wins` |
 | FAM-44 | `SC-7:proto-existing-tags-unchanged` |
-| FAM-45 | `SC-7:protocol-version-stays-2-with-families` |
+| FAM-45 | `SC-7:families-add-no-protocol-version` |
 | FAM-46 | `SC-2:extension-field-wrong-length-codes` |
 | FAM-47 | SC-2+SC-7: `SC-2:lease-admission-order-with-field-checks`, `SC-7:lease-admission-degree-bound-too-large` |
 | FAM-48 | SC-2+SC-7: `SC-2:legacy-lease-with-family-rejected`, `SC-7:coordinator-never-sets-family-on-legacy-lease` |

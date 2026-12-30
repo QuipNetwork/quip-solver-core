@@ -626,7 +626,7 @@ async fn a_binary_that_never_connects_fails_the_family_gate() {
     assert!(!report.is_conformant(), "{}", report.summary());
     assert!(
         matches!(
-            report.outcome("hello-protocol-version-2", None),
+            report.outcome("hello-protocol-version", None),
             Some(CaseOutcome::Failed(_))
         ),
         "{}",

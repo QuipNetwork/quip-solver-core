@@ -21,6 +21,30 @@ A solver binary supports four modes.
 This mode prints what the solver supports, then exits. It must not open the
 device.
 
+`supported_kinds` and `generators` must match what the solver serves. A solver
+that declines leases lists only `ISING_SAMPLE` and no generators. It answers an
+`ISING_GENERATE` job with `Reject` reason `UNSUPPORTED_KIND`. The Rust
+`Sampler::accepts_leases` switch makes the session do all three.
+
+`solve_options`, `Capabilities` field 20, lists the options that `--solve`
+accepts in its `options` object. Each entry has a `name` and a `type`. The
+type is `OPTION_TYPE_BOOL`, `OPTION_TYPE_INT`, `OPTION_TYPE_NUMBER`, or
+`OPTION_TYPE_STRING`. An empty list means the solver accepts no options. The
+Rust `Sampler::solve_options` method declares the list. Hello and
+`GetCapabilities` carry the same list.
+
+A solver may refuse an option value of the listed type that it does not
+support. The user must learn of each such value, so the solver does one of
+two things:
+
+- It exits 64 and writes a message on stderr that names the option and the
+  value.
+- It runs, and writes a warning on stderr that names the option and the value
+  it did not apply.
+
+A solver must never ignore an option value without a message. The Rust
+`Sampler::check_option` method refuses a value with exit 64.
+
 ### `--solve`
 
 This mode reads one problem as JSON on stdin. It writes the solutions as JSON
@@ -28,8 +52,9 @@ on stdout, then exits.
 
 `XQSA` and IsingMark use `--solve`.
 
-The input is one JSON object. Every key except `beta_schedule_type` and
-`anneal_time_us` is required. A solver rejects any other key.
+The input is one JSON object. A solver requires every key except
+`beta_schedule_type`, `anneal_time_us`, `options`, and the IQM keys `problem`
+and `bounds`, and it rejects any other key.
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -39,10 +64,11 @@ The input is one JSON object. Every key except `beta_schedule_type` and
 | `num_reads` | integer, at least 1 | Reads to return. |
 | `num_sweeps` | integer | Sweeps per read. |
 | `sweeps_per_beta` | integer, at least 1 | Sweeps at each beta rung. |
-| `beta_range` | `null` or `[hot, cold]` | Beta at the two ends of the ladder. `null` lets the solver choose. |
+| `beta_range` | `null` or `[hot, cold]` | Beta at the two ends of the ladder. `hot` is greater than 0, and `cold` is at least `hot`. `null` lets the solver choose. |
 | `beta_schedule_type` | `"geometric"` or `"linear"` | Optional. Absent means `"geometric"`. |
 | `seed` | integer from 0 to 2^64 − 1 | Random seed. The same seed gives the same samples. |
 | `anneal_time_us` | integer, at least 1 | Optional. Anneal time of each read in microseconds, for a quantum annealer. Only a solver that lists `anneal-time` accepts it. |
+| `options` | object | Optional. Absent, `null`, or `{}` means no options. Each key is an option name from `solve_options`. Each value is a JSON scalar of the listed type. A solver passes the object to its algorithm without change. |
 
 A quantum annealer has no sweeps, beta ladder, or seed. It still requires
 `num_sweeps`, `sweeps_per_beta`, `beta_range`, and `seed`, and echoes them in
@@ -55,10 +81,29 @@ The output is one JSON array with one object per read, and a trailing newline.
 | `spins` | array of -1 and +1 | One spin per node. |
 | `energy_milli` | integer | Exact energy of `spins` under the input model, in milli units. |
 | `timing` | object | `sample_us`, the time inside the sampler, and `total_us`, the whole solve. Both are integers in microseconds. |
-| `sampler` | object | `backend` and `algorithm` as `--capabilities` names them, then `num_reads`, `num_sweeps`, `sweeps_per_beta`, `beta_range`, `beta_schedule_type`, and `seed` as the solve used them, and `anneal_time_us` when the input carried it. |
+| `sampler` | object | `backend` and `algorithm` as `--capabilities` names them, then `num_reads`, `num_sweeps`, `sweeps_per_beta`, `beta_range`, `beta_schedule_type`, and `seed` as the solve used them, `beta_ladder`, and `anneal_time_us` when the input carried it. |
 | `embedding` | object | Only under `--embed`. `embedded` is `true`, `chain_break_fraction` is the fraction of chains broken in this read, from 0 to 1, and `max_chain_length` is the longest chain in the embedding, an integer of at least 1. |
 
 `timing` and `sampler` are the same for every read of one solve.
+
+`beta_ladder` is an object that reports the ladder the solve ran, not an echo
+of the input. `kind` is `"geometric"` or `"linear"`. `betas` is an array of
+numbers, the beta at each rung in the order the solve visited them.
+`reported_by` is `"sampler"` when the solver's own sampler stated the ladder,
+and `"sdk"` when the SDK built it from the request because the sampler did not
+state one. For a ladder built from the request, the rung count is `num_sweeps`
+divided by `sweeps_per_beta`, rounded down, and at least 1. A ladder of one
+rung holds the `cold` end.
+`beta_schedule_type` equals `beta_ladder.kind`, so a solver that ran a
+different kind than the one asked reports the kind it ran. A solver that
+cannot run the requested schedule still refuses with exit 64.
+
+A solver that lists `linear-schedule` must state its own ladder, so its
+`reported_by` is `"sampler"`. For a `"linear"` request its `betas` must be the
+evenly spaced ladder from the hot to the cold end of `beta_range`. A ladder
+with `reported_by` `"sdk"` proves only what was asked, so the conformance gate
+fails a solver that lists the feature and reports it. A solver that does not
+list `linear-schedule` may omit `beta_ladder` or report `"sdk"`.
 
 A solver that lists `embed` accepts the `--embed` flag beside `--solve`.
 Without it, the solver samples the model on its working graph as given, and
@@ -84,9 +129,18 @@ The input is malformed, exit 64, when any of these holds:
 - `j` and `edges` differ in length.
 - An endpoint is outside `h`.
 - An edge joins a node to itself.
+- `beta_range` has a `hot` end that is not greater than 0, or a `cold` end below `hot`.
 - `beta_schedule_type` is not `"geometric"` or `"linear"`.
 - `beta_schedule_type` is `"linear"` and the solver does not list `linear-schedule`.
 - `anneal_time_us` is present and the solver does not list `anneal-time`, or it is 0.
+- `options` is not an object, or it has a key that `solve_options` does not list.
+- An option value has a type other than the one `solve_options` lists for it.
+  `OPTION_TYPE_NUMBER` takes any JSON number, `OPTION_TYPE_INT` takes only an
+  integer, and `null` is never valid.
+- The solver does not support an option value of the listed type, and it
+  refuses that value.
+- `problem` is not `"ising"` or `"iqm"`, or `bounds` is present and `problem`
+  is not `"iqm"`.
 
 The model exceeds the solver, exit 65, when any of these holds:
 
@@ -98,6 +152,31 @@ The model exceeds the solver, exit 65, when any of these holds:
 - `--embed` is set and the embedder cannot place the model.
 
 A refused problem writes nothing on stdout.
+
+The IQM form asks for an integer quadratic model, the `IQM_SAMPLE` kind of
+section 3. It adds two keys to the input:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `problem` | `"ising"` or `"iqm"` | Optional. Absent means `"ising"`, the preceding form. `"iqm"` selects the IQM form. |
+| `bounds` | array of integers from 0 to 2^32 − 1 | Required in the IQM form, refused in the Ising form. The inclusive upper bound of each variable, one per entry of `h`. The lower bound is 0. |
+
+In the IQM form, `h` holds the linear coefficients and `j` the pair
+coefficients, both in units. `edges` holds the pairs. Every other key keeps
+its meaning. Each read has `values`, one integer per variable in `h` order,
+in place of `spins`. `energy_milli` is the exact energy of `values`.
+`sampler` has the same fields as in the Ising form, without `beta_ladder`.
+
+A solver refuses the IQM form as malformed, exit 64, when any rule for the
+Ising form fails, or when any of these holds:
+
+- The solver does not list `IQM_SAMPLE` in `supportedKinds`.
+- `bounds` is missing or empty, or it has a different length than `h`.
+- A coefficient is not a whole number of milli.
+
+`maxNodes` and `maxEdges` bound the variables and the pairs, and a model over
+either exits 65. The model limits `maxDegree`, `maxLocalFieldMilli`, and
+`exactResolutionMilli` do not apply to the IQM form.
 
 ### `--check`
 
@@ -153,15 +232,35 @@ Messages flow in this order:
 4. The solver sends `Ready`.
 5. The coordinator may send `Topology` and `SetTarget` before or after
    `Ready`. A round that never sends them is valid.
-6. The solver and the coordinator exchange `JobRequest` and `Job` until
+6. The coordinator may send `Calibrate` to a solver that lists `calibrate`,
+   after `Topology` and before the first `Job`. It waits for
+   `CalibrateDone` before it sends a job. See [Calibration](#calibration).
+7. The solver and the coordinator exchange `JobRequest` and `Job` until
    `Shutdown`.
 
+The first `Configure` starts the session.
+In a version 3 session, the coordinator may send `Configure` again after `Ready`.
+A later `Configure` resets the beta ladder defaults and changes nothing else.
+The solver sends no `Ready` and no `JobRequest` for it.
+The solver keeps the `queue_depth`, the timers, and the `backend_toml` of the first `Configure`.
+A coordinator must not send a later `Configure` in a version 2 session.
+See [Beta ladder](#beta-ladder).
+
 `Hello.capabilities` holds the protocol version, identity enums, limits, and supported features.
-Require `Hello.capabilities.protocol_version == 2` and send `Welcome { protocol_version: 2 }`.
-A Rust solver rejects any other welcome version with `ConfigInvalid`, exit code 64.
-A v1 peer cannot complete this handshake.
+A solver speaks one protocol version and states it in `Hello.capabilities.protocol_version`.
+This release speaks version 3.
+A coordinator supports version 2 and version 3.
+It sends `Welcome` with the version that the solver stated, and it uses that version for the whole session.
+No version before version 2 is supported.
+A coordinator that gets any other version in `Hello` sends `Welcome` with the latest version that it supports.
+When a `Welcome` has a version other than the version of the solver, the solver sends `Fatal` with exit code 64, and then exits with code 64.
+This rule ends every session in which the two sides have no common version.
 The package name remains `quip.v1`.
-See the [coordinator upgrade guide](docs/coordinator-upgrade-v2.md) for every changed field number.
+
+Version 3 adds two things to version 2: the beta ladder fields, and a later `Configure` that resets the ladder defaults.
+A coordinator must not send those fields, or a later `Configure`, in a version 2 session.
+See the [version 3 upgrade guide](docs/coordinator-upgrade-v3.md) for the rules of a coordinator that supports both versions.
+See the [version 2 upgrade guide](docs/coordinator-upgrade-v2.md) for every field number that version 2 changed.
 
 `SetTarget.num_sweeps` can pin the sweep budget.
 A `gibbs` solver runs and reports twice this count.
@@ -178,7 +277,7 @@ M is the solver. C is the coordinator.
 | `SetTarget` | C→M | Difficulty target and optional parameter pins. |
 | `Ready` | M→C | Configured and ready to accept jobs. |
 | `JobRequest` | M→C | Grant credits. |
-| `Job` | C→M | One Ising problem or a salt lease. |
+| `Job` | C→M | An Ising problem, a salt lease, or an integer quadratic model. |
 | `Result` | M→C | Plain job solutions or the reads a lease backend chose to report for one salt. |
 | `LeaseDone` | M→C | Finish a lease and report its counts and lowest energy. |
 | `Reject` | M→C | Decline a job, with a reason. |
@@ -189,6 +288,8 @@ M is the solver. C is the coordinator.
 | `Fatal` | M→C | Report a fatal reason before exit. |
 | `GetCapabilities` | C→M | Ask for the `Capabilities` message. |
 | `Capabilities` | M→C | Reply with what this solver supports. |
+| `Calibrate` | C→M | Tune the solver against reference instances before the workload. |
+| `CalibrateDone` | M→C | Report the outcome of one `Calibrate`. |
 
 ### Coefficients and solutions
 
@@ -319,6 +420,42 @@ The default path adds the offset after exact rescoring.
 The normative rules are in [docs/problem-families.md](docs/problem-families.md).
 See [Wire extension](docs/problem-families.md#wire-extension) and [Lease admission](docs/problem-families.md#lease-admission).
 
+### Integer quadratic models
+
+`IQM_SAMPLE` is job kind 4. Its `Job.iqm`, field 8, carries an `IqmProblem`.
+Variable `i` takes an integer value from 0 to `upper_bounds[i]`, inclusive.
+The energy of an assignment `x` is the XQMX energy
+`E(x) = Σ h_i·x_i + Σ j_k·x_u·x_v`. The second sum runs over the pairs
+`(u, v)` in `edges`. No term couples a variable to itself. This kind has no
+constraints.
+
+`IqmProblem` uses the coefficient rules of `IsingProblem`: `encoding`,
+`scale`, and little-endian `h` and `j`, with an exact `i32` milli value for
+each element. `h` has one value per entry of `upper_bounds`. `j` has one
+value per pair. `num_reads` and `num_sweeps` override `SetTarget` as they do
+in `IsingProblem`.
+
+A solver claims the kind by listing `IQM_SAMPLE` in `supported_kinds`. A
+solver that does not list it answers each `IQM_SAMPLE` job with `Reject`
+`UNSUPPORTED_KIND`.
+
+A solver that lists it answers with one `Result`, which holds one `Solution`
+per read. `Solution.values`, field 4, holds the value of each variable in
+`upper_bounds` order, and `Solution.spins` is empty. `energy_milli` is
+`E(values)` in milli. The integer sum is exact and saturates at the ends of
+the `i64` range. `Solution.values` is empty for the Ising kinds.
+
+The solver rejects an `IQM_SAMPLE` job with these reasons:
+
+| Reason | When |
+|---|---|
+| `EXPIRED` | The deadline has passed. |
+| `MALFORMED` | `iqm` is missing, `upper_bounds` is empty, `edges.u` and `edges.v` differ in length, `h` and `upper_bounds` differ in length, `j` and the pairs differ in length, a pair names a variable outside `upper_bounds`, a pair joins a variable to itself, or a coefficient breaks the coefficient rules of this section. |
+| `TOO_LARGE` | The variables exceed `max_nodes`, the pairs exceed `max_edges`, or `num_reads` exceeds the read limit. |
+
+The model limits below do not apply to this kind. A job at generation 0 is
+never cancelled. A job at a higher generation follows section 5.
+
 ### Model limits
 
 `Capabilities` fields 14 to 16 state which models a solver solves correctly, beyond `max_nodes` and `max_edges`.
@@ -369,14 +506,26 @@ Node `i` is bit `i % 8` of byte `i / 8`, lowest bit first. Bit
 `ceil(num_nodes / 8)` bytes, and its padding bits are `0`. The entries come in
 order of energy, lowest first.
 
-Three fields set where a seeded anneal starts. The value `0` in any of
-them means the solver picks.
+Three fields set where a seeded anneal starts. The value `0` in
+`reversal_s_milli` or `reversal_pause_us` means the solver picks. The value
+`0` in `start_beta_milli` selects the default start that follows the table.
 
 | Field | Used by | Meaning |
 |---|---|---|
 | `start_beta_milli`, 10 | Seeded SA | Inverse temperature the anneal starts from, in milli-units. |
 | `reversal_s_milli`, 11 | Seeded quantum processing unit | Anneal fraction `s` that the reverse anneal backs off to, in milli-units, from 1 to 999. |
 | `reversal_pause_us`, 12 | Seeded quantum processing unit | Pause at the reversal point, in microseconds. |
+
+A seeded SA run with `start_beta_milli` set to `0` starts at the midpoint of
+the beta range in the spacing of its own ladder:
+
+| Ladder | Default start |
+|---|---|
+| Geometric | `sqrt(beta_hot * beta_cold)` |
+| Linear | `(beta_hot + beta_cold) / 2` |
+
+The ladder then runs from the start to `beta_cold` over the same number of
+rungs as a cold run. A start larger than `beta_cold` holds the ladder at the start.
 
 The solver applies these rules:
 
@@ -391,6 +540,102 @@ The solver applies these rules:
 
 The Rust session applies the two `MALFORMED` rules to every job, whether or
 not the solver lists the feature.
+
+### Beta ladder
+
+In a version 3 session, a coordinator can set the two ends of the beta ladder
+and its shape. A version 2 session has none of these fields. `BetaRange` holds `hot`, the first rung, and `cold`, the last rung. Both are
+doubles. `BetaSchedule` is `BETA_SCHEDULE_GEOMETRIC`, with log-spaced rungs, or
+`BETA_SCHEDULE_LINEAR`, with evenly spaced rungs.
+
+Each setting has a session field and a model field:
+
+| Field | Scope |
+|---|---|
+| `Configure.beta_range`, 6, and `Configure.beta_schedule`, 7 | The session default. It applies to each plain job that does not set the field and to each model of a lease. |
+| `IsingProblem.beta_range`, 18, and `IsingProblem.beta_schedule`, 19 | One model. It overrides the session default. |
+
+The solver resolves the range and the schedule separately. For each one, the
+solver uses the first value that it finds, in this order:
+
+1. The `IsingProblem` field.
+2. The `Configure` field.
+3. For the range, the range that the solver derives from the coefficients of
+   the model. For the schedule, geometric.
+
+Each `Configure` resets both session defaults. A field that the `Configure`
+does not set returns to the solver default. The new defaults apply to each job
+and each lease that the solver receives after that `Configure`. A lease that
+the solver already admitted keeps its ladder. A ladder that is not valid ends
+the session on a later `Configure` in the same way as on the first.
+
+The beta ladder does not apply to an `IQM_SAMPLE` job. An IQM solver has its
+own configuration, which is a placeholder in this release.
+
+Every version 3 solver gets the range. A solver that has no beta ladder, such
+as a quantum processing unit, checks the range and the schedule, and then
+ignores a valid range. Every version 3 solver then gives the same answer to a
+ladder that is not valid.
+
+A linear schedule needs a solver that lists `linear-schedule`, and a geometric
+schedule needs no feature.
+
+A range is valid when both ends are finite, `hot` is greater than 0, and `cold`
+is at least `hot`. A schedule is not valid when its value is
+unknown, or when it is linear and the solver does not list `linear-schedule`.
+
+| Condition | Solver behavior |
+|---|---|
+| A range or a schedule on an `IsingProblem` is not valid. | Send `Reject` with `MALFORMED`. |
+| A range or a schedule on `Configure` is not valid. | Send `Fatal` with exit code 64 and end the session. |
+
+Models that have the same range and schedule can share one ladder. A solver
+that batches models by ladder can then run differently weighted models in one
+launch.
+
+### Calibration
+
+A solver can tune itself against reference instances before it mines.
+Calibration runs outside the workload: at boot, or as an offline tuning run.
+This contract carries the exchange only. The coordinator chooses the
+instances and when to calibrate. The solver chooses how to tune.
+
+A solver that serves the exchange lists the feature string `calibrate` in
+`Capabilities.features`. The coordinator sends `Calibrate` only to a solver
+that lists it. It sends `Calibrate` after `Topology` and before the first
+`Job`, and waits for `CalibrateDone` before it sends a job.
+
+`Calibrate` is `CoordMsg` field 10. It holds these fields:
+
+| Field | Meaning |
+|---|---|
+| `family`, 1 | The family parameters, a `FamilyDescriptor` as a job carries it. |
+| `instances`, 2 | One `CalibrationInstance` per reference instance. |
+| `deadline_ms`, 3 | Unix time in milliseconds, as `Job.deadline_ms`. `0` sets no deadline. |
+
+Each `CalibrationInstance` holds an `id`, the `nonce`, the
+`achieved_energy_milli` of a reference run, and the target
+`max_energy_milli`. The topology is the latest `Topology` of the session.
+
+The solver answers each `Calibrate` with exactly one `CalibrateDone`,
+`MinerMsg` field 10, unless `Shutdown` ends the session first. It holds an
+`outcome` and an optional free-text `summary` for the operator:
+
+| Outcome | Meaning |
+|---|---|
+| `CALIBRATE_OUTCOME_DONE` | The new tuning is in effect. |
+| `CALIBRATE_OUTCOME_FAILED` | The calibration failed. The solver keeps its current tuning. |
+| `CALIBRATE_OUTCOME_DEADLINE_PASSED` | The deadline passed first. The solver keeps its current tuning. |
+
+The solver enforces the deadline. When the deadline passes, the solver sends
+`DEADLINE_PASSED` at once and keeps its current tuning, even if the work
+finishes later. A `Calibrate` that arrives after its deadline gets
+`DEADLINE_PASSED`. No outcome ends the session.
+
+The Rust session also answers `FAILED` to a `Calibrate` that arrives before
+any `Topology`, or that reaches a solver without the feature. Solvers in
+other languages need not answer a `Calibrate` that the coordinator must not
+send them.
 
 ## 4. The sampler contract
 
@@ -445,8 +690,11 @@ Use `quip_protocol::scoring::energy_from_milli` to score stored milli integers.
 `ModelLimits::UNSTATED` makes no claim.
 A solver that lists `exact-coefficients` gets every job refused whose conversion to `C` is not exact.
 
+`SampleParams.beta_range` is the `(hot, cold)` range of the ladder, or `None` when the solver derives it.
+The session sets it from the `beta_range` fields.
+
 `SampleParams.schedule` is a `BetaSchedule`, `Geometric` by default.
-Session jobs are always `Geometric`.
+The session sets it from the `beta_schedule` fields.
 `BetaSchedule::build` builds either ladder.
 A solver whose ladder honours `Linear` lists `linear-schedule` in `BackendIdentity.features`.
 
@@ -456,17 +704,26 @@ Use `Backend::Cpu` and `Algorithm::Sa` for a CPU simulated annealer.
 The [migration name table](MIGRATING.md#identity-names) lists all supported names.
 The fixed map in `quip_protocol::session` keeps command-line identity strings lowercase.
 
-The sixteen defaulted methods are:
+The twenty-five defaulted methods are:
 
 | Method | Default |
 |---|---|
 | `sample_stream` | Serial loop over `sample`. Polls the cancel token at dequeue. |
+| `beta_ladder` | `None`. `--solve` reports the ladder that the SDK builds from the request, with `reported_by` set to `"sdk"`. A solver that lists `linear-schedule` must override it. |
+| `accepts_leases` | `true`. `false` lists only `ISING_SAMPLE`, advertises no generators and no generated families, and rejects every `ISING_GENERATE` job with `UNSUPPORTED_KIND`. |
+| `accepts_iqm` | `false`. The session does not list `IQM_SAMPLE` and rejects every `IQM_SAMPLE` job with `UNSUPPORTED_KIND`. `true` lists the kind and sends its jobs to `sample_iqm`. |
+| `sample_iqm` | Returns `DeviceFault` if called without an override. |
+| `accepts_calibrate` | `false`. The session answers every `Calibrate` with `FAILED`. `true` adds `calibrate` to the advertised features. |
+| `calibrate` | Returns `Declined` if called without an override. |
+| `solve_options` | None. Lists the `--solve` options the solver accepts, each with a name and a type. The SDK refuses an undeclared option or a value of the wrong type with exit 64 before it samples. The sampler reads the validated values from `SampleParams::options`. |
+| `check_option` | `Ok`. Accepts every value of the listed type. An `Err` refuses the value before sampling, with exit 64 and a message that names the option and the value. |
 | `accepts_warm_start` | `false`. `true` adds `initial-spins` to the advertised features. |
 | `sample_warm` | Ignores the `WarmStart` and calls `sample`. |
 | `sample_stream_warm` | Serial loop over `sample_warm` for a seeded job and `sample` for a cold one. |
 | `stream_width` | `1` |
 | `declared_stream_width` | `1`. `0` declares a device-dependent width, resolved when the device opens. |
 | `utilization` | `0.0` |
+| `headroom` | `None`. Each `Status` leaves `headroom` unset and sets `limit_reached` to `false`. |
 | `should_throttle` | `false` |
 | `max_reads` | `u32::MAX` |
 | `apply_config` | No action. |
@@ -484,6 +741,8 @@ Each listed parameter set must pass the schema and bounds of every listed revisi
 The session validates the declaration before it runs any mode.
 An invalid declaration logs an error and exits 70 in every mode, before the device opens.
 `capabilities_for::<S, C>(&id)` builds the advertised `Capabilities` and returns `DeclarationError` for an invalid declaration.
+A declaration that lists `generated` claims is also invalid for a sampler whose `accepts_leases` returns `false`.
+`DeclarationError::GeneratedWithoutLeases` reports it.
 
 A sampler that returns `true` from `accepts_family_metadata` receives every job through `sample_stream_warm`, and never through `sample_stream`.
 `WarmStreamJob.family` holds `Some(FamilyContext)` for a job that passed the checks, and `None` for any other job.
@@ -507,7 +766,7 @@ The session adds the offset for a lease salt (FAM-52) and never for an explicit 
 
 An explicit job reaches the binding checks in this order:
 
-1. The plain checks (G9): parse, shape, size, model limits, and warm start.
+1. The plain checks (G9): parse, shape, size, model limits, warm start, and beta ladder.
 2. A binding with no descriptor, or a pair that `support_code` gives code 5 or 6, takes the generic tier (FAM-65, FAM-69).
 3. Codes 7, 8, 9, and 10, then the bounds code 13 and the instance codes 15 and 16, in the order of FAM-65.
 4. The `max_reads` check.
@@ -570,6 +829,67 @@ The coordinator verifies everything it receives.
 A sampler panic is still a device fault and ends the run.
 C solvers use the default lease path and have no local-generation callback.
 
+### Integer quadratic models
+
+A solver serves `IQM_SAMPLE` by returning `true` from `accepts_iqm()` and
+overriding this method:
+
+```rust
+fn sample_iqm(
+    &self,
+    model: &IqmModel,
+    params: &SampleParams,
+) -> Result<Vec<Vec<u32>>, SampleError>;
+```
+
+`accepts_iqm()` defaults to `false`, and the session then lists no
+`IQM_SAMPLE` and rejects the kind. `sample_iqm` defaults to a `DeviceFault`.
+`IqmModel` holds `upper_bounds`, `h_milli`, `j_milli`, and `edges`.
+`sample_iqm` returns exactly one assignment per read. The session and
+`--solve` call it on a blocking thread. They check the count, check that
+each assignment has one value per variable within its bound, and score it
+with `IqmModel::energy_milli`. The SDK reports output that fails a check as
+a `DeviceFault`. The session runs at most `stream_width` calls of
+`sample_iqm` at once. These calls can overlap the Ising `sample_stream`.
+A backend that serves both kinds on one device must serialize its
+own device access. After `Shutdown`, a running call delays the session no
+longer than the grace deadline. For a
+session job, the sweep budget comes from the same sources as for an Ising
+job, and the seed from the OS.
+
+### Calibration hook
+
+A solver serves the `Calibrate` exchange by returning `true` from
+`accepts_calibrate()` and overriding this method:
+
+```rust
+fn calibrate(
+    &self,
+    request: &Calibrate,
+    topology: &Topology,
+) -> Result<Calibration<Self>, SampleError>;
+```
+
+`accepts_calibrate()` defaults to `false`. The session then removes
+`calibrate` from the advertised features and answers each `Calibrate` with
+`FAILED`. A `true` value adds `calibrate` to the features.
+`calibrate` defaults to `SampleError::Declined`.
+
+The session calls `calibrate` on a blocking thread, one call at a time, with
+the latest `Topology`. The hook must not change the tuning itself. It returns
+the change as a `Calibration`, which holds a summary and a function that
+applies the change. The session applies it only when the hook returns `Ok`
+before the deadline, and then answers `DONE`. An `Err` or a panic answers
+`FAILED` with the error text. A hook still running at the deadline answers
+`DEADLINE_PASSED`, and the session drops its change when it returns. The
+session cannot stop the thread, so a long search should check the deadline
+itself. After `Shutdown`, a running call delays the session no longer than
+the grace deadline.
+
+Jobs are not held while a calibration runs. If a coordinator sends a job
+before `CalibrateDone`, the hook and its `apply` run alongside `sample`, so
+both must be safe in that case.
+
 ### Sampling errors
 
 `SampleError` has four variants. Plain jobs use these wire responses:
@@ -591,6 +911,41 @@ The session calls `sample_stream_warm` instead of `sample_stream` only when
 `num_reads`, and the start point. A solver that uses warm starts overrides
 `accepts_warm_start` and `sample_warm`. A solver that keeps more than one
 model in flight overrides `sample_stream_warm` instead of `sample_warm`.
+
+### Per-job cost and budget reporting
+
+`SamplerMeta` reports the device time of one job:
+
+| Field | Meaning |
+|---|---|
+| `device_access_time_us` | Device time the job used, in microseconds, for any backend. |
+| `qpu_access_us` | QPU time only, in microseconds. Zero for every other backend. |
+
+A job that the solver cancels or rejects can still cost money, because a
+device may bill the time it ran before it stopped. Such a job has no `Result`
+and so has no `SamplerMeta`. The solver reports the cost in `Status`. Every
+`Status` carries the `headroom` of that moment. Time billed for a cancelled or
+rejected job lowers the `headroom` in the next `Status`. The coordinator reads
+it from the `Status` that answers a `Ping`. The protocol has no per-job cost
+field in `Status`.
+
+`Status` has two fields for the budget:
+
+| Field | Meaning |
+|---|---|
+| `headroom` | The fraction of the spending or capacity budget still available, from `0.0` to `1.0`. It is unset when the solver reports none. |
+| `limit_reached` | The solver has hit a limit. Default `false`. |
+
+A solver that sends `headroom` keeps it within `0.0` to `1.0`. A solver that
+sends `limit_reached` as `true` refuses every new job with `OVERLOADED` until
+the limit resets, and then sends `limit_reached` as `false` in a later `Status`.
+
+In the Rust binding, `Sampler::headroom` returns `Option<Headroom>`. The
+session copies `Headroom.fraction` and `Headroom.limit_reached` into each
+`Status` without change. The default is `None`: `headroom` stays unset and
+`limit_reached` stays `false`. The session does not refuse jobs for the solver.
+A solver that reports `limit_reached` as `true` returns `SampleError::DeviceBusy`
+from `sample` until the limit resets, which sends `OVERLOADED`.
 
 ## 5. Cancellation
 
@@ -657,6 +1012,40 @@ A solver is conformant when all of these hold:
 - `quip-solver-drive --solve <solver-binary>` reports no failed case.
 - A solver that lists `generated_families` passes the family gate, `quip-solver-drive --family <solver-binary> unix://<socket>`, as [Family conformance](docs/family-conformance.md) defines it.
 - The adaptive parameters of the solver match the `golden_adapt.json` cases.
+- Every `Status.headroom` the solver sends is within `0.0` to `1.0`.
+- A solver that lists `calibrate` gets one `Calibrate`, after `Topology` and
+  before the first job, with a deadline two seconds ahead. The driver
+  expects exactly one `CalibrateDone`. A `DONE` or `FAILED` answer arrives by
+  the deadline. A `DEADLINE_PASSED` answer arrives at the deadline. The
+  driver allows one second for delivery. A solver that does not list the
+  feature gets no `Calibrate` and must send no `CalibrateDone`.
+- Every session sends one `IQM_SAMPLE` job at generation 0. When the solver
+  lists the kind, the driver requires a `Result` whose values are within the
+  bounds and whose energies are the scores of those values. Otherwise the
+  solver must reject the job with `UNSUPPORTED_KIND`.
+- Every session sends one `ISING_GENERATE` lease. A solver that does not list
+  the kind must reject it with `UNSUPPORTED_KIND`.
+- A version 3 session gets the beta ladder cases. The driver sends a later
+  `Configure` with a range, then five jobs, then one more `Configure` that
+  clears the range. A version 2 session gets none of these messages. The
+  table shows the answer that each job needs.
+
+  | Job | Required answer |
+  |---|---|
+  | No ladder field, so the session default applies | `Result` |
+  | A valid range and a geometric schedule | `Result` |
+  | A linear schedule | `Result` when the solver lists `linear-schedule`. `Reject` with `MALFORMED` otherwise. |
+  | A range whose `cold` end is below `hot` | `Reject` with `MALFORMED` |
+  | An unknown schedule value | `Reject` with `MALFORMED` |
+
+  A `JobRequest` in answer to a later `Configure` fails the credit count.
+- The driver cannot see which ladder a session solver ran, because a `Result`
+  does not report it. The `--solve` gate checks the ladder itself.
+- A solver whose final `Status` has `limit_reached` set to `true` refuses the
+  next job with `OVERLOADED`. The driver sends a `Ping` after every other job
+  of its walk. When the answering `Status` has `limit_reached`, the driver sends
+  one more job and expects `Reject` with `OVERLOADED` and no `Result`. A solver
+  that clears `limit_reached` before that `Ping` gets no probe.
 
 The driver spawns any executable. The driver speaks the proto over the
 socket. This definition holds for a solver written in any language.
@@ -674,17 +1063,20 @@ Every solver must pass the base cases:
 - An eight-node ring solves, with the output fields that section 2 lists and energies that score correctly.
 - The same seed gives the same samples.
 - Each malformed input in section 2 exits 64 and writes nothing.
+- `option-undeclared`: an option that the solver does not list exits 64.
 
 Other cases run only when the solver advertises the behaviour:
 
 | Advertised | Case |
 |---|---|
-| `linear-schedule` | A linear schedule solves. Without the feature, it exits 64. |
+| `linear-schedule` | A linear schedule solves. Every read reports a `beta_ladder` with `reported_by` set to `"sampler"`, kind `linear`, and the linear ladder of the request. Without the feature, it exits 64. |
+| `solveOptions` not empty | `option-valid` sends each listed option alone with a value of its type: `true`, `1`, `1.5`, or `"default"`. The ring must solve, or the solver exits 64 with a message on stderr. `option-wrong-type` sends each listed option with a value of another type, which exits 64. |
 | `maxDegree` | A star at the limit solves. One more leaf exits 65. |
 | `maxLocalFieldMilli` | A local field at the limit solves. One step more exits 65. |
 | `exact-coefficients` and `exactResolutionMilli` | A coefficient on the step solves. One off the step exits 65. |
 | `anneal-time` | The ring with an anneal time solves and echoes it. An anneal time of 0 exits 64. Without the feature, any anneal time exits 64. |
 | `embed` | A complete graph on 24 nodes solves under `--embed`, with an `embedding` object on every read. Without `--embed`, it exits 65. |
+| `IQM_SAMPLE` in `supportedKinds` | The IQM form of a four-variable ring solves. Each value is within its bound, and each energy is the score of its values. One bound short exits 64. Without the kind, the IQM form exits 64. |
 
 No quantum annealer in service has a native degree of 23, so the complete
 graph on 24 nodes is off every working graph.
@@ -710,8 +1102,14 @@ async fn solver_is_conformant() {
 ## 7. Versioning
 
 Release `0.0.2-rc3` uses protocol version 2 and breaks the v1 wire contract.
-Update coordinators and solvers together. The protobuf package remains `quip.v1`.
+The protobuf package remains `quip.v1`.
 The retired field numbers remain reserved.
+
+Release `0.0.18` uses protocol version 3, which adds the beta ladder fields.
+A coordinator supports versions 2 and 3 during the change, so a version 2 solver keeps working.
+A version 3 solver needs a coordinator that supports version 3.
+Update the coordinator before the solvers.
+A later release removes version 2.
 
 Pin a tag. Never a branch, and never a bare revision.
 
@@ -776,7 +1174,7 @@ For an `f64` CPU sampler, the output has this shape:
   "maxNodes": 100000,
   "maxEdges": 1000000,
   "features": [],
-  "protocolVersion": 2,
+  "protocolVersion": 3,
   "streamWidth": 1,
   "encodings": ["COEFFICIENT_ENCODING_I32", "COEFFICIENT_ENCODING_F64"],
   "generators": ["GENERATOR_ALGORITHM_BLAKE3_CHACHA8_V1"]
@@ -785,7 +1183,7 @@ For an `f64` CPU sampler, the output has this shape:
 
 The Rust session advertises `I32` plus the solver's own encoding, without duplicates.
 `Fixed<I4, S>` advertises only `I32`.
-Rust and C solvers advertise the default generator even without local generation.
+Rust and C solvers advertise the default generator even without local generation, unless a Rust sampler returns `false` from `accepts_leases`.
 The Python and TypeScript examples advertise only `ISING_SAMPLE` and `I32`, with no generators.
 
 `streamWidth: 0` declares a width that is a property of the opened device,

@@ -12,7 +12,7 @@ def _sample_capabilities() -> miner_pb2.Capabilities:
         supported_kinds=[miner_pb2.ISING_SAMPLE],
         max_nodes=100,
         max_edges=200,
-        protocol_version=2,
+        protocol_version=3,
     )
 
 
@@ -38,7 +38,7 @@ def test_hello_requires_token(monkeypatch):
                 algorithm=miner_pb2.ALGORITHM_SA,
                 supported_kinds=[miner_pb2.ISING_SAMPLE],
                 features=["streaming"],
-                protocol_version=2,
+                protocol_version=3,
                 native_topology_hash=b"\x01\x02",
             ),
             {},
@@ -53,7 +53,7 @@ def test_build_hello(monkeypatch, caps, scalars, features, native_hash):
     h = session.build_hello("qpu-0", caps)
     assert h.miner_id == "qpu-0"
     assert h.session_token == "tok-abc"
-    assert h.capabilities.protocol_version == 2
+    assert h.capabilities.protocol_version == 3
     for field, value in scalars.items():
         assert getattr(h.capabilities, field) == value, field
     assert list(h.capabilities.features) == features
@@ -80,14 +80,16 @@ def test_configure_defaults():
 
 
 def test_welcome_rejects_other_protocol_version():
-    session.check_welcome(miner_pb2.Welcome(protocol_version=2))
-    with pytest.raises(session.BadWelcome) as ei:
-        session.check_welcome(miner_pb2.Welcome(protocol_version=1))
-    assert ei.value.version == 1
+    session.check_welcome(miner_pb2.Welcome(protocol_version=3))
+    # Version 2 is refused too: a solver speaks one version.
+    for other in (1, 2):
+        with pytest.raises(session.BadWelcome) as ei:
+            session.check_welcome(miner_pb2.Welcome(protocol_version=other))
+        assert ei.value.version == other
 
 
 def test_identity_names_match_the_rust_map():
-    assert session.PROTOCOL_VERSION == 2
+    assert session.PROTOCOL_VERSION == 3
     assert session.BACKEND_NAMES == {
         miner_pb2.BACKEND_UNSPECIFIED: "unspecified",
         miner_pb2.BACKEND_CPU: "cpu",

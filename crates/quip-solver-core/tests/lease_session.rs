@@ -6,6 +6,7 @@ use quip_proto::v1::{
     self as wire, coord_msg, miner_msg,
     miner_service_server::{MinerService, MinerServiceServer},
 };
+use quip_protocol::session::PROTOCOL_VERSION;
 use quip_protocol::{
     lease::{verify_lease_result, LeaseSpec, TopologyView},
     target::Target,
@@ -189,7 +190,7 @@ impl Session {
         };
         let caps = hello.capabilities.unwrap();
         s.native_hash.clone_from(&caps.native_topology_hash);
-        assert_eq!(caps.protocol_version, 2);
+        assert_eq!(caps.protocol_version, PROTOCOL_VERSION);
         assert!(caps
             .supported_kinds
             .contains(&(wire::JobKind::IsingGenerate as i32)));
@@ -206,7 +207,7 @@ impl Session {
             ]
         );
         s.send(coord_msg::Msg::Welcome(wire::Welcome {
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
         }))
         .await;
         s.send(coord_msg::Msg::Configure(wire::Configure {

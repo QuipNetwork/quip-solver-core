@@ -214,8 +214,7 @@ Node `i` occupies bit `i % 8` of byte `i / 8`.
 Bit 1 means +1 and bit 0 means `-1`.
 Require exactly `ceil(num_nodes / 8)` bytes and zero padding bits.
 Use `quip_protocol::wire::decode_spins_packed` to decode and check this layout.
-The Python wheel's `encode_spins` and `decode_spins` instead use one byte per spin.
-Use its `encode_spins_packed` and `decode_spins_packed` for v2 solutions.
+The Python wheel has the same codec as `encode_spins_packed` and `decode_spins_packed`.
 
 Replace local target and lease verification copies with `quip-protocol` functions.
 The default `session` feature enables the protobuf adapters.

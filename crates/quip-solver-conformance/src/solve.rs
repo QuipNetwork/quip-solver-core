@@ -9,6 +9,8 @@
 //! `exactResolutionMilli`. A solver that
 //! advertises nothing optional skips those cases rather than failing them.
 
+mod iqm;
+
 use quip_protocol::scoring::energy_milli;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -147,6 +149,12 @@ struct Advertised {
     max_degree: Option<u64>,
     max_local_field_milli: Option<u64>,
     exact_resolution_milli: Option<u64>,
+    /// `(name, type)` of each option in `solveOptions`, the type spelled as
+    /// the protobuf JSON mapping does, such as `OPTION_TYPE_INT`.
+    solve_options: Vec<(String, String)>,
+    /// `supportedKinds`, each spelled as the protobuf JSON mapping does, such
+    /// as `IQM_SAMPLE`.
+    supported_kinds: Vec<String>,
 }
 
 impl Advertised {
@@ -186,6 +194,36 @@ impl Advertised {
                 .ok_or("a feature is not a string")
         })
         .collect::<Result<Vec<_>, _>>()?;
+        let supported_kinds = match json.get("supportedKinds") {
+            None => &[][..],
+            Some(v) => v
+                .as_array()
+                .ok_or("--capabilities supportedKinds is not an array")?,
+        }
+        .iter()
+        .map(|k| {
+            k.as_str()
+                .map(str::to_owned)
+                .ok_or("a supported kind is not a string")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+        let solve_options = match json.get("solveOptions") {
+            None => &[][..],
+            Some(v) => v
+                .as_array()
+                .ok_or("--capabilities solveOptions is not an array")?,
+        }
+        .iter()
+        .map(|o| {
+            let field = |key: &str| {
+                o.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("a solveOptions entry has no string {key}"))
+            };
+            Ok((field("name")?, field("type")?))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
         Ok(Self {
             backend: text("backend")?,
             algorithm: text("algorithm")?,
@@ -195,11 +233,17 @@ impl Advertised {
             max_degree: optional("maxDegree")?,
             max_local_field_milli: optional("maxLocalFieldMilli")?,
             exact_resolution_milli: optional("exactResolutionMilli")?,
+            solve_options,
+            supported_kinds,
         })
     }
 
     fn lists(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
+    }
+
+    fn lists_kind(&self, kind: &str) -> bool {
+        self.supported_kinds.iter().any(|k| k == kind)
     }
 
     /// A bounded limit: `Some(n)` with `n > 0`.
@@ -260,6 +304,7 @@ struct Problem {
     edges: Vec<(usize, usize)>,
     num_reads: usize,
     schedule: Option<&'static str>,
+    beta_range: Option<(f64, f64)>,
     anneal_time_us: Option<u64>,
 }
 
@@ -271,6 +316,7 @@ impl Problem {
             edges,
             num_reads: 4,
             schedule: None,
+            beta_range: None,
             anneal_time_us: None,
         }
     }
@@ -287,7 +333,7 @@ impl Problem {
             "num_reads": self.num_reads,
             "num_sweeps": 64,
             "sweeps_per_beta": 1,
-            "beta_range": null,
+            "beta_range": self.beta_range,
             "seed": BASE_SEED,
         });
         if let Some(object) = v.as_object_mut() {
@@ -457,7 +503,7 @@ fn check_solutions(
         "num_reads": problem.num_reads,
         "num_sweeps": 64,
         "sweeps_per_beta": 1,
-        "beta_range": null,
+        "beta_range": problem.beta_range,
         "beta_schedule_type": problem.schedule.unwrap_or("geometric"),
         "seed": BASE_SEED,
     });
@@ -509,10 +555,14 @@ fn check_solutions(
         if micros("sample_us")? > micros("total_us")? {
             return Err(format!("solution {index} sample_us exceeds total_us"));
         }
-        if read.get("sampler") != Some(&expected_sampler) {
+        // `beta_ladder` is optional here and graded by `schedule_case`.
+        let mut sampler = read.get("sampler").cloned().unwrap_or(Value::Null);
+        if let Some(object) = sampler.as_object_mut() {
+            let _ = object.remove("beta_ladder");
+        }
+        if sampler != expected_sampler {
             return Err(format!(
-                "solution {index} sampler is {}, expected {expected_sampler}",
-                read.get("sampler").unwrap_or(&Value::Null)
+                "solution {index} sampler is {sampler}, expected {expected_sampler}"
             ));
         }
         if embedded {
@@ -568,6 +618,20 @@ fn check_refused(run: &Run, code: i32) -> Result<(), String> {
 async fn expect_solved(bin: &str, adv: &Advertised, problem: &Problem) -> Result<Reads, String> {
     let run = run(bin, &["--solve"], &problem.bytes()).await?;
     check_solutions(adv, problem, &run, false)
+}
+
+/// Grade one in-type option value. The solver may solve with it, or refuse a
+/// value it does not support with exit 64 and a message on stderr. A silent
+/// refusal fails.
+fn grade_valid_option(adv: &Advertised, problem: &Problem, run: &Run) -> Result<(), String> {
+    if run.code == Some(EXIT_CONFIG_INVALID) {
+        check_refused(run, EXIT_CONFIG_INVALID)?;
+        if run.stderr.trim().is_empty() {
+            return Err("refused an in-type value with exit 64 and nothing on stderr".into());
+        }
+        return Ok(());
+    }
+    check_solutions(adv, problem, run, false).map(|_| ())
 }
 
 /// Send `input` and require exit `code` with nothing on stdout.
@@ -626,6 +690,8 @@ pub async fn drive_solve(bin_path: &str) -> SolveReport {
     resolution_cases(bin_path, &adv, &mut report).await;
     anneal_time_case(bin_path, &adv, &base, &mut report).await;
     embed_case(bin_path, &adv, &mut report).await;
+    option_cases(bin_path, &adv, &base, &mut report).await;
+    iqm::iqm_cases(bin_path, &adv, &mut report).await;
     report
 }
 
@@ -642,7 +708,7 @@ async fn base_cases(bin: &str, adv: &Advertised, base: &Problem, report: &mut So
     report.grade("solve", first.map(|_| ()));
     report.grade("same-seed", same_seed);
 
-    let malformed: [(&'static str, Vec<u8>); 9] = [
+    let malformed: [(&'static str, Vec<u8>); 10] = [
         ("malformed-json", b"not json".to_vec()),
         (
             "unknown-key",
@@ -694,25 +760,202 @@ async fn base_cases(bin: &str, adv: &Advertised, base: &Problem, report: &mut So
                 let _ = o.insert("beta_schedule_type".into(), json!("cosine"));
             }),
         ),
+        (
+            "reversed-beta-range",
+            edited(base, |o| {
+                let _ = o.insert("beta_range".into(), json!([4.0, 0.5]));
+            }),
+        ),
     ];
     for (name, input) in malformed {
         report.grade(name, expect_refused(bin, &input, EXIT_CONFIG_INVALID).await);
     }
 }
 
+/// Hot and cold beta the `linear-schedule` case asks for.
+pub const LADDER_RANGE: (f64, f64) = (0.1, 5.0);
+
+/// Rungs of the ladder the `linear-schedule` case expects: its 64 sweeps at
+/// one sweep per rung.
+pub const LADDER_RUNGS: usize = 64;
+
+/// The ladder the gate expects of a solver that ran the linear request, the
+/// same as `quip_solver_core::BetaSchedule::Linear.build` for
+/// [`LADDER_RANGE`] and [`LADDER_RUNGS`]. This crate cannot depend on the
+/// core crate, so a core test holds the two equal.
+#[must_use]
+pub fn expected_linear_ladder() -> Vec<f64> {
+    let (hot, cold) = LADDER_RANGE;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the rung index and count are small"
+    )]
+    let step = |i: usize| i as f64 / (LADDER_RUNGS - 1) as f64;
+    (0..LADDER_RUNGS)
+        .map(|i| hot + step(i) * (cold - hot))
+        .collect()
+}
+
+/// Check that the `beta_ladder` of every read is the linear ladder asked for.
+fn check_linear_ladder(reads: &Value) -> Result<(), String> {
+    let want = expected_linear_ladder();
+    for (index, read) in reads
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .enumerate()
+    {
+        let ladder = read
+            .pointer("/sampler/beta_ladder")
+            .ok_or_else(|| format!("solution {index} reports no sampler.beta_ladder"))?;
+        if ladder.get("reported_by") != Some(&json!("sampler")) {
+            return Err(format!(
+                "solution {index} beta_ladder.reported_by is {}, not \"sampler\": \
+                 a solver that lists linear-schedule must state its own ladder",
+                ladder.get("reported_by").unwrap_or(&Value::Null)
+            ));
+        }
+        if ladder.get("kind") != Some(&json!("linear")) {
+            return Err(format!(
+                "solution {index} ran a ladder of kind {}, not \"linear\"",
+                ladder.get("kind").unwrap_or(&Value::Null)
+            ));
+        }
+        let betas: Vec<f64> = ladder
+            .get("betas")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("solution {index} beta_ladder has no betas array"))?
+            .iter()
+            .map(|b| {
+                b.as_f64()
+                    .ok_or_else(|| format!("solution {index} has a non-numeric rung {b}"))
+            })
+            .collect::<Result<_, _>>()?;
+        let same = betas.len() == want.len()
+            && betas
+                .iter()
+                .zip(&want)
+                .all(|(got, want)| (got - want).abs() <= 1e-9 * want.abs().max(1.0));
+        if !same {
+            return Err(format!(
+                "solution {index} ran {} rungs that are not the linear ladder from {} to {} in {} rungs",
+                betas.len(),
+                LADDER_RANGE.0,
+                LADDER_RANGE.1,
+                want.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn schedule_case(bin: &str, adv: &Advertised, base: &Problem, report: &mut SolveReport) {
     let linear = Problem {
         schedule: Some("linear"),
+        beta_range: Some(LADDER_RANGE),
         ..base.clone()
     };
     let result = if adv.lists(LINEAR_SCHEDULE_FEATURE) {
-        expect_solved(bin, adv, &linear).await.map(|_| ())
+        match run(bin, &["--solve"], &linear.bytes()).await {
+            Ok(run) => check_solutions(adv, &linear, &run, false)
+                .and_then(|_| {
+                    serde_json::from_slice::<Value>(&run.stdout).map_err(|e| e.to_string())
+                })
+                .and_then(|reads| check_linear_ladder(&reads)),
+            Err(why) => Err(why),
+        }
     } else {
         // Without the feature the solver would anneal geometric and say
         // nothing, so it must refuse the key as an older binary does.
         expect_refused(bin, &linear.bytes(), EXIT_CONFIG_INVALID).await
     };
     report.grade("linear-schedule", result);
+}
+
+/// A value of the type `kind` names, for the valid-option case. The gate
+/// cannot know a solver's range, so it sends the plainest value of the type.
+fn valid_option_value(kind: &str) -> Result<Value, String> {
+    match kind {
+        "OPTION_TYPE_BOOL" => Ok(json!(true)),
+        "OPTION_TYPE_INT" => Ok(json!(1)),
+        "OPTION_TYPE_NUMBER" => Ok(json!(1.5)),
+        "OPTION_TYPE_STRING" => Ok(json!("default")),
+        other => Err(format!("solveOptions lists the unknown type {other}")),
+    }
+}
+
+/// A value that is not of the type `kind` names.
+fn wrong_option_value(kind: &str) -> Value {
+    if kind == "OPTION_TYPE_STRING" {
+        json!(1)
+    } else {
+        json!("not-the-declared-type")
+    }
+}
+
+/// The base problem with `options` as its `options` object.
+fn with_options(base: &Problem, options: Value) -> Vec<u8> {
+    edited(base, |o| {
+        let _ = o.insert("options".into(), options);
+    })
+}
+
+/// Options: every advertised option takes a valid value, an unadvertised
+/// name is refused, and a value of the wrong type is refused. The refusals
+/// are exit 64 with nothing on stdout, as for any malformed request.
+async fn option_cases(bin: &str, adv: &Advertised, base: &Problem, report: &mut SolveReport) {
+    let mut valid = Ok(());
+    for (name, kind) in &adv.solve_options {
+        let attempt = match valid_option_value(kind) {
+            Ok(value) => match run(
+                bin,
+                &["--solve"],
+                &with_options(base, json!({ name: value })),
+            )
+            .await
+            {
+                Ok(run) => grade_valid_option(adv, base, &run),
+                Err(why) => Err(why),
+            },
+            Err(why) => Err(why),
+        };
+        if let Err(why) = attempt {
+            valid = Err(format!("option {name}: {why}"));
+            break;
+        }
+    }
+    if adv.solve_options.is_empty() {
+        report.push(
+            "option-valid",
+            CaseOutcome::Skipped("the solver advertises no solveOptions".into()),
+        );
+    } else {
+        report.grade("option-valid", valid);
+    }
+
+    // A name no solver advertises, so it is undeclared for every solver.
+    let undeclared = with_options(base, json!({"quip-conformance-undeclared": true}));
+    report.grade(
+        "option-undeclared",
+        expect_refused(bin, &undeclared, EXIT_CONFIG_INVALID).await,
+    );
+
+    let mut wrong = Ok(());
+    for (name, kind) in &adv.solve_options {
+        let input = with_options(base, json!({ name: wrong_option_value(kind) }));
+        if let Err(why) = expect_refused(bin, &input, EXIT_CONFIG_INVALID).await {
+            wrong = Err(format!("option {name}: {why}"));
+            break;
+        }
+    }
+    if adv.solve_options.is_empty() {
+        report.push(
+            "option-wrong-type",
+            CaseOutcome::Skipped("the solver advertises no solveOptions".into()),
+        );
+    } else {
+        report.grade("option-wrong-type", wrong);
+    }
 }
 
 /// A model just inside the limits solves; one just outside is capacity.
@@ -996,6 +1239,33 @@ mod tests {
         assert_eq!(v.get("j"), Some(&json!([-1.0])));
         assert_eq!(v.get("beta_schedule_type"), Some(&json!("linear")));
         assert!(pair(0.0, 0.0).to_json().get("beta_schedule_type").is_none());
+    }
+
+    #[test]
+    fn an_in_type_option_value_may_be_refused_only_with_a_message() {
+        let adv = adv();
+        let problem = base_problem(&adv);
+        let refused = |code: i32, stdout: &str, stderr: &str| Run {
+            code: Some(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.to_owned(),
+        };
+        let message = "option restarts value 1 is not supported";
+        assert_eq!(
+            grade_valid_option(&adv, &problem, &refused(64, "", message)),
+            Ok(())
+        );
+        // (label, run) pairs that must fail.
+        for (label, run) in [
+            ("silent refusal", refused(64, "", "  \n")),
+            ("refusal that wrote solutions", refused(64, "[]", message)),
+            ("refusal with another code", refused(65, "", message)),
+        ] {
+            assert!(
+                grade_valid_option(&adv, &problem, &run).is_err(),
+                "{label} must fail"
+            );
+        }
     }
 
     fn ok_run(stdout: &Value) -> Run {

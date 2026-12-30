@@ -3,10 +3,11 @@
 //! Exercises the loop without any real backend: handshake, Ready, credits, job
 //! results, each Reject reason, and clean exit.
 
-use quip_proto::v1::RejectReason;
+use quip_proto::v1::{CalibrateOutcome, RejectReason};
 use quip_solver_conformance::driver::{
-    drive_miner, drive_miner_bad_welcome, drive_miner_close_after_welcome,
-    drive_miner_close_before_welcome, drive_miner_one_job,
+    drive_miner, drive_miner_bad_configure, drive_miner_bad_welcome,
+    drive_miner_close_after_welcome, drive_miner_close_before_welcome, drive_miner_one_job,
+    drive_miner_unlisted_calibrate, drive_miner_with_args, DriverReport,
 };
 mod common;
 
@@ -57,6 +58,33 @@ async fn a_solver_that_ignores_its_seeds_fails_the_initial_spins_grade() {
     assert!(!report.is_conformant());
 }
 
+/// A solver that does not advertise `ISING_GENERATE` is graded on refusing a
+/// lease with `UNSUPPORTED_KIND`, and passes the whole walk.
+#[tokio::test]
+async fn a_solver_that_declines_leases_rejects_one_with_unsupported_kind() {
+    let bin = example_bin("mock_sampler_no_lease")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket("no-lease");
+    let report = drive_miner(&bin, &format!("unix://{socket}")).await;
+    assert!(report.lease.is_none(), "no lease scenario ran: {report:?}");
+    assert!(
+        report.has_reject(b"job-lease", RejectReason::UnsupportedKind),
+        "missing UNSUPPORTED_KIND reject for job-lease: {:?}",
+        report.rejects
+    );
+    assert!(report.lease_conformant(), "{}", report.summary());
+    // It does not list IQM_SAMPLE either, so the IQM job is refused too.
+    assert!(report.iqm.is_none(), "no IQM scenario ran: {report:?}");
+    assert!(
+        report.has_reject(b"job-iqm", RejectReason::UnsupportedKind),
+        "missing UNSUPPORTED_KIND reject for job-iqm: {:?}",
+        report.rejects
+    );
+    assert!(report.iqm_conformant(), "{}", report.summary());
+    assert!(report.is_conformant(), "{}", report.summary());
+}
+
 #[tokio::test]
 async fn mock_sampler_passes_loop_conformance() {
     let bin = example_bin("mock_sampler_miner")
@@ -102,6 +130,15 @@ async fn mock_sampler_passes_loop_conformance() {
         report.rejects
     );
     assert_eq!(report.exit_code, 0, "clean shutdown expected");
+    // The mock lists IQM_SAMPLE: its IQM Result is scored within the bounds.
+    assert!(
+        report
+            .iqm
+            .as_ref()
+            .is_some_and(|iqm| iqm.solutions > 0 && iqm.defect.is_none()),
+        "IQM job not served: {:?}",
+        report.iqm
+    );
 
     // The granular assertions above are a diagnostic aid, not the gate: each
     // one names the axis that broke. `is_conformant()` is the gate a
@@ -109,6 +146,9 @@ async fn mock_sampler_passes_loop_conformance() {
     // it let requirements (the Cancel ack, the job-bad-j reject) drift
     // unchecked. Assert the whole verdict too, so the two can never diverge.
     assert!(report.is_conformant(), "{report:?}");
+    // The mock does not list `calibrate`, so the walk sends no `Calibrate`.
+    assert_eq!(report.calibrate_deadline_ms, None, "{}", report.summary());
+    assert!(report.calibrate_dones.is_empty(), "{}", report.summary());
 }
 
 #[tokio::test]
@@ -166,6 +206,18 @@ async fn a_bad_welcome_is_explained_then_exits_config_invalid() {
         "a conformant miner sends Fatal before exiting ConfigInvalid: {report:?}"
     );
     assert!(report.bad_welcome_conformant(), "{report:?}");
+}
+
+/// A `Configure` range the solver cannot build a ladder from ends the session
+/// with a reason, before `Ready`.
+#[tokio::test]
+async fn a_bad_configure_is_explained_then_exits_config_invalid() {
+    let bin = example_bin("mock_sampler_miner")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket("bad-configure");
+    let report = drive_miner_bad_configure(&bin, &format!("unix://{socket}")).await;
+    assert!(report.bad_configure_conformant(), "{report:?}");
 }
 
 /// A coordinator that vanishes mid-session is not a clean end.
@@ -248,4 +300,105 @@ async fn a_device_fault_ends_the_session_instead_of_requesting_more_work() {
         "a wedged device must exit InternalFatal, not keep accepting jobs"
     );
     assert!(report.stderr.contains("test: wedged"), "{}", report.stderr);
+}
+
+#[tokio::test]
+async fn a_solver_that_refuses_work_at_its_limit_with_overloaded_passes_the_walk() {
+    let bin = example_bin("mock_sampler_limit")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket("limit");
+    let report = drive_miner(&bin, &format!("unix://{socket}")).await;
+
+    assert!(report.limit_probe_sent, "{}", report.summary());
+    assert!(
+        report.has_reject(b"job-limit", RejectReason::Overloaded),
+        "{}",
+        report.summary()
+    );
+    assert!(report.headroom_conformant(), "{}", report.summary());
+    assert!(report.is_conformant(), "{}", report.summary());
+}
+
+#[tokio::test]
+async fn a_solver_that_keeps_serving_at_its_limit_fails_the_walk() {
+    let bin = example_bin("mock_sampler_limit")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket("limit-ignored");
+    let report =
+        drive_miner_with_args(&bin, &["--ignore-limit"], &format!("unix://{socket}")).await;
+
+    assert!(report.limit_probe_sent, "{}", report.summary());
+    assert!(!report.limit_conformant(), "{}", report.summary());
+    assert!(!report.is_conformant(), "{}", report.summary());
+}
+
+/// Run the full walk against the calibrating mock in `mode`.
+async fn calibrate_walk(mode: &str) -> DriverReport {
+    let bin = example_bin("mock_sampler_calibrate")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket(&format!("calibrate-{mode}"));
+    drive_miner_with_args(&bin, &["--calibrate", mode], &format!("unix://{socket}")).await
+}
+
+/// The outcomes of every `CalibrateDone` of a walk, in arrival order.
+fn calibrate_outcomes(report: &DriverReport) -> Vec<i32> {
+    report.calibrate_dones.iter().map(|d| d.outcome).collect()
+}
+
+#[tokio::test]
+async fn a_calibration_that_succeeds_passes_the_walk() {
+    let report = calibrate_walk("done").await;
+    assert_eq!(calibrate_outcomes(&report), [CalibrateOutcome::Done as i32]);
+    assert_eq!(
+        report
+            .calibrate_dones
+            .first()
+            .and_then(|d| d.summary.as_deref()),
+        Some("mock tuning 2"),
+        "{}",
+        report.summary()
+    );
+    assert!(report.is_conformant(), "{}", report.summary());
+}
+
+#[tokio::test]
+async fn a_calibration_that_fails_passes_the_walk() {
+    let report = calibrate_walk("fail").await;
+    assert_eq!(
+        calibrate_outcomes(&report),
+        [CalibrateOutcome::Failed as i32]
+    );
+    assert!(report.is_conformant(), "{}", report.summary());
+}
+
+/// The hook overruns the deadline. The session answers at the deadline and
+/// keeps serving the walk.
+#[tokio::test]
+async fn a_calibration_past_its_deadline_passes_the_walk() {
+    let report = calibrate_walk("slow").await;
+    assert_eq!(
+        calibrate_outcomes(&report),
+        [CalibrateOutcome::DeadlinePassed as i32]
+    );
+    assert!(report.calibrate_conformant(), "{}", report.summary());
+    assert!(report.is_conformant(), "{}", report.summary());
+}
+
+/// The walk never sends `Calibrate` to a solver without the feature. One sent
+/// anyway is answered with `FAILED`, and the session continues to a clean end.
+#[tokio::test]
+async fn a_solver_without_calibrate_answers_one_sent_anyway_with_failed() {
+    let bin = example_bin("mock_sampler_miner")
+        .to_string_lossy()
+        .into_owned();
+    let socket = unique_socket("calibrate-unlisted");
+    let report = drive_miner_unlisted_calibrate(&bin, &format!("unix://{socket}")).await;
+    assert!(
+        report.unlisted_calibrate_conformant(),
+        "{}",
+        report.summary()
+    );
 }

@@ -22,6 +22,7 @@ fn public_surface_is_exported() {
     // (E0308).
     let _ = quip_solver_conformance::driver::drive_miner;
     let _ = quip_solver_conformance::driver::drive_miner_bad_welcome;
+    let _ = quip_solver_conformance::driver::drive_miner_bad_configure;
     let _ = quip_solver_conformance::driver::drive_miner_one_job;
     let _ = quip_solver_conformance::driver::drive_miner_close_after_welcome;
     let _ = quip_solver_conformance::driver::drive_miner_close_before_welcome;
@@ -31,6 +32,8 @@ fn public_surface_is_exported() {
     let _ = DriverReport::is_conformant;
     let _ = DriverReport::lease_conformant;
     let _ = DriverReport::bad_welcome_conformant;
+    let _ = DriverReport::bad_configure_conformant;
+    let _ = DriverReport::ladder_conformant;
     let _ = DriverReport::close_after_welcome_conformant;
     let _ = DriverReport::close_before_welcome_conformant;
     let _ = DriverReport::credit_ledger_balanced;

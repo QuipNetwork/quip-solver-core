@@ -10,14 +10,18 @@
 
 use quip_proto::v1::miner_service_server::{MinerService, MinerServiceServer};
 use quip_proto::v1::{
-    coord_msg, ising_problem, miner_msg, Cancel, Capabilities, Configure, CoordMsg, EdgeList,
-    GetCapabilities, Hello, IsingProblem, IsingProblemGenerator, Job, JobKind, MinerMsg, Ping,
+    coord_msg, ising_problem, miner_msg, BetaRange, BetaSchedule, Calibrate, CalibrateOutcome,
+    CalibrationInstance, Cancel, Capabilities, Configure, CoordMsg, EdgeList, GetCapabilities,
+    Hello, IqmProblem, IsingProblem, IsingProblemGenerator, Job, JobKind, MinerMsg, Ping,
     RejectReason, SetTarget, Shutdown, Status as MinerStatus, Topology, Welcome,
 };
 use quip_protocol::lease::{verify_lease_result, TopologyView};
-use quip_protocol::scoring::energy_milli;
+use quip_protocol::scoring::{energy_milli, iqm_energy_from_milli};
+use quip_protocol::session::{
+    supports_beta_ladder, COORDINATOR_PROTOCOL_VERSIONS, PROTOCOL_VERSION,
+};
 use quip_protocol::target::Target;
-use quip_protocol::wire::{decode_spins_packed, encode_i32_le, encode_spins_packed};
+use quip_protocol::wire::{decode_i32_le, decode_spins_packed, encode_i32_le, encode_spins_packed};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -42,7 +46,7 @@ pub(crate) const PHASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Expressed in phase budgets rather than as a flat number: a walk in which
 /// every phase times out must still run to completion, so the report names all
 /// the phases that failed instead of reporting a single kill.
-const CHILD_TIMEOUT: Duration = Duration::from_secs(PHASE_TIMEOUT.as_secs() * 13);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(PHASE_TIMEOUT.as_secs() * 15);
 
 /// How long the harness waits for the session handler to hand back its outcome
 /// once the child has exited.
@@ -77,8 +81,43 @@ const LIVE_GENERATION: u64 = 2;
 /// ordinary jobs — every one of those is already settled behind a barrier.
 const CANCEL_GENERATION: u64 = 3;
 
+/// Id of the job the walk sends to a solver that reported `limit_reached`.
+const LIMIT_JOB_ID: &[u8] = b"job-limit";
+
 const LEASE_JOB_ID: &[u8] = b"job-lease";
+
+/// Id of the one `IQM_SAMPLE` job the walk sends.
+const IQM_JOB_ID: &[u8] = b"job-iqm";
+
+/// Observations from the `IQM_SAMPLE` job, sent to a miner that advertises
+/// the kind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IqmOutcome {
+    /// Solutions in the miner's `Result`, each checked against the bounds and
+    /// re-scored.
+    pub solutions: usize,
+    /// The first defect found in that `Result`, when there was one.
+    pub defect: Option<String>,
+}
 const LEASE_SALTS: u32 = 4;
+
+/// How far ahead of sending it the walk sets the `Calibrate` deadline.
+const CALIBRATE_BUDGET_MS: u64 = 2_000;
+
+/// How late after the deadline a `CalibrateDone` may arrive. The session
+/// enforces the deadline itself, so this covers only delivery.
+const CALIBRATE_DELIVERY_SLACK_MS: u64 = 1_000;
+
+/// One `CalibrateDone` the miner sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedCalibrateDone {
+    /// The wire `CalibrateOutcome` value.
+    pub outcome: i32,
+    /// The free-text summary, when the miner set one.
+    pub summary: Option<String>,
+    /// Unix time in milliseconds at which the driver read the message.
+    pub received_unix_ms: u64,
+}
 
 /// Observations from the four-salt generation scenario.
 #[derive(Debug, Clone, Default)]
@@ -153,6 +192,13 @@ pub enum Terminal {
 pub struct DriverReport {
     /// Lease observations, populated only when generation is advertised.
     pub lease: Option<LeaseOutcome>,
+    /// `IQM_SAMPLE` observations, populated only when the kind is advertised.
+    pub iqm: Option<IqmOutcome>,
+    /// Unix deadline, in milliseconds, of the `Calibrate` the driver sent.
+    /// `None` when it sent none.
+    pub calibrate_deadline_ms: Option<u64>,
+    /// Every `CalibrateDone` the miner sent, in arrival order.
+    pub calibrate_dones: Vec<ObservedCalibrateDone>,
     /// True when the first inbound message was a valid `Hello`.
     pub handshake_ok: bool,
     /// The `Hello` the miner opened with, when it sent one.
@@ -176,6 +222,10 @@ pub struct DriverReport {
     pub cancel_acked: bool,
     /// True when a `Status` arrived in the `Ping` phase.
     pub ping_acked: bool,
+    /// True when the walk sent the limit probe job. It does so after a probing
+    /// `Ping` whose `Status` carried `limit_reached`, to check that the solver
+    /// refuses the next job with `OVERLOADED`.
+    pub limit_probe_sent: bool,
     /// The `Capabilities` the miner returned for `GetCapabilities`.
     pub capabilities_received: Option<Capabilities>,
     /// Highest generation the script cancelled, or `0` when it cancelled none.
@@ -206,7 +256,7 @@ const REQUIRED_RESULTS: [&[u8]; 5] = [
 /// a fast sampler legitimately finishes before the `Cancel` lands. Its
 /// *forbidden* outcomes are graded instead (see
 /// [`live_cancel_conformant`](DriverReport::live_cancel_conformant)).
-const PERMITTED_RESULTS: [&[u8]; 7] = [
+const PERMITTED_RESULTS: [&[u8]; 10] = [
     b"job-1",
     b"job-2",
     b"job-hash",
@@ -214,7 +264,27 @@ const PERMITTED_RESULTS: [&[u8]; 7] = [
     b"job-seeded",
     b"job-warm-proof",
     b"job-cancel",
+    LADDER_DEFAULT_JOB_ID,
+    LADDER_JOB_ID,
+    LADDER_LINEAR_JOB_ID,
 ];
+
+/// Job on the session ladder a later `Configure` set. Version 3 sessions only.
+const LADDER_DEFAULT_JOB_ID: &[u8] = b"job-ladder-default";
+/// Job that carries its own valid range and a geometric schedule.
+const LADDER_JOB_ID: &[u8] = b"job-ladder";
+/// Job that asks for a linear schedule: solved by a solver that lists
+/// [`LINEAR_SCHEDULE_FEATURE`], rejected as `MALFORMED` by any other.
+const LADDER_LINEAR_JOB_ID: &[u8] = b"job-ladder-linear";
+/// Job whose range has its cold end below its hot end.
+const LADDER_BAD_RANGE_JOB_ID: &[u8] = b"job-bad-range";
+/// Job whose schedule value no version defines.
+const LADDER_BAD_SCHEDULE_JOB_ID: &[u8] = b"job-bad-schedule";
+
+/// The feature string a solver lists when its ladder can be linear. Mirrors
+/// `quip_solver_core::LINEAR_SCHEDULE_FEATURE`, which this crate cannot depend
+/// on (see [`GIBBS_SWEEP_MULTIPLIER`]).
+pub const LINEAR_SCHEDULE_FEATURE: &str = "linear-schedule";
 
 /// The feature string a solver lists in `Hello.features` when it uses
 /// `IsingProblem.initial_spins`. Mirrors `quip_solver_core::INITIAL_SPINS_FEATURE`,
@@ -258,22 +328,29 @@ impl DriverReport {
             && self.has_reject(b"job-gate", RejectReason::UnsupportedKind)
             && self.has_reject(b"job-old", RejectReason::Expired)
             && self.warm_start_conformant()
+            && self.ladder_conformant()
             && self.lease_conformant()
+            && self.iqm_conformant()
+            && self.calibrate_conformant()
             && self.cancel_acked
             && self.ping_acked
             && self.capabilities_conformant()
             && self.live_cancel_conformant()
+            && self.headroom_conformant()
+            && self.limit_conformant()
             && self.credit_ledger_balanced()
             && self.terminal == Terminal::Closed
             && self.timed_out_phases.is_empty()
             && self.exit_code == 0
     }
 
-    /// Grade salt leases only when the miner advertises `ISING_GENERATE`.
+    /// Grade salt leases. A miner that advertises `ISING_GENERATE` must serve
+    /// the four-salt lease. A miner that does not must answer one lease with
+    /// `Reject` `UNSUPPORTED_KIND`.
     #[must_use]
     pub fn lease_conformant(&self) -> bool {
-        !advertises_lease(self.hello.as_ref())
-            || self.lease.as_ref().is_some_and(|lease| {
+        if advertises_lease(self.hello.as_ref()) {
+            self.lease.as_ref().is_some_and(|lease| {
                 lease.results == LEASE_SALTS
                     && lease.results_verified == LEASE_SALTS
                     && lease
@@ -281,6 +358,69 @@ impl DriverReport {
                         .is_some_and(|(salts, _)| salts == u64::from(LEASE_SALTS))
                     && lease.credit_refunded
             })
+        } else {
+            self.has_reject(LEASE_JOB_ID, RejectReason::UnsupportedKind)
+        }
+    }
+
+    /// Grade the `IQM_SAMPLE` job. A miner that advertises the kind must return
+    /// a `Result` whose values respect the bounds and score to the energies it
+    /// reports. A miner that does not must answer with `Reject`
+    /// `UNSUPPORTED_KIND`.
+    #[must_use]
+    pub fn iqm_conformant(&self) -> bool {
+        if advertises_iqm(self.hello.as_ref()) {
+            self.iqm
+                .as_ref()
+                .is_some_and(|iqm| iqm.solutions > 0 && iqm.defect.is_none())
+                && !self.rejects.iter().any(|r| r.job_id == IQM_JOB_ID)
+        } else {
+            self.has_reject(IQM_JOB_ID, RejectReason::UnsupportedKind)
+        }
+    }
+
+    /// Grade the `Calibrate` exchange. A miner that lists `calibrate` gets one
+    /// `Calibrate` and must answer with exactly one `CalibrateDone`: `DONE` or
+    /// `FAILED` by the deadline, or `DEADLINE_PASSED` at the deadline. Each may
+    /// arrive up to one second late. A miner that does not
+    /// list it gets none and must send none.
+    #[must_use]
+    pub fn calibrate_conformant(&self) -> bool {
+        if !advertises_calibrate(self.hello.as_ref()) {
+            return self.calibrate_deadline_ms.is_none() && self.calibrate_dones.is_empty();
+        }
+        let Some(deadline) = self.calibrate_deadline_ms else {
+            return false;
+        };
+        let [done] = self.calibrate_dones.as_slice() else {
+            return false;
+        };
+        let latest = deadline.saturating_add(CALIBRATE_DELIVERY_SLACK_MS);
+        match CalibrateOutcome::try_from(done.outcome) {
+            Ok(CalibrateOutcome::Done | CalibrateOutcome::Failed) => {
+                done.received_unix_ms <= latest
+            }
+            Ok(CalibrateOutcome::DeadlinePassed) => {
+                (deadline..=latest).contains(&done.received_unix_ms)
+            }
+            Ok(CalibrateOutcome::Unspecified) | Err(_) => false,
+        }
+    }
+
+    /// Verdict for [`drive_miner_unlisted_calibrate`]: a miner that does not
+    /// list `calibrate` answers the one `Calibrate` it gets with exactly one
+    /// `CalibrateDone` outcome `FAILED`, then shuts down cleanly.
+    #[must_use]
+    pub fn unlisted_calibrate_conformant(&self) -> bool {
+        self.handshake_ok
+            && !advertises_calibrate(self.hello.as_ref())
+            && self.calibrate_deadline_ms.is_some()
+            && matches!(
+                self.calibrate_dones.as_slice(),
+                [done] if done.outcome == CalibrateOutcome::Failed as i32
+            )
+            && self.terminal == Terminal::Closed
+            && self.exit_code == 0
     }
 
     /// Every required `Result` present, no unexpected one, and each carrying
@@ -422,6 +562,63 @@ impl DriverReport {
             })
     }
 
+    /// True when the session ran on a version that carries the beta ladder.
+    /// Only then does the walk send a ladder field or a later `Configure`,
+    /// and only then is [`ladder_conformant`](Self::ladder_conformant) graded.
+    #[must_use]
+    pub fn speaks_beta_ladder(&self) -> bool {
+        speaks_beta_ladder(self.hello.as_ref())
+    }
+
+    /// A version 3 solver answers the beta ladder: it solves a job on the
+    /// session default and a job with its own range, and rejects a range or a
+    /// schedule that is not valid as `MALFORMED`. A linear schedule is solved
+    /// by a solver that lists [`LINEAR_SCHEDULE_FEATURE`] and rejected as
+    /// `MALFORMED` by any other.
+    ///
+    /// The later `Configure` that sets the session default must not start the
+    /// session again. That is graded by the credit ledger: a second grant
+    /// leaves more credits than jobs.
+    ///
+    /// A version 2 session passes: the walk sends it none of this.
+    #[must_use]
+    pub fn ladder_conformant(&self) -> bool {
+        if !self.speaks_beta_ladder() {
+            return true;
+        }
+        let solved = |id: &[u8]| self.results.iter().any(|r| r.job_id == id);
+        let linear = if advertises_linear_schedule(self.hello.as_ref()) {
+            solved(LADDER_LINEAR_JOB_ID)
+        } else {
+            self.has_reject(LADDER_LINEAR_JOB_ID, RejectReason::Malformed)
+        };
+        solved(LADDER_DEFAULT_JOB_ID)
+            && solved(LADDER_JOB_ID)
+            && linear
+            && self.has_reject(LADDER_BAD_RANGE_JOB_ID, RejectReason::Malformed)
+            && self.has_reject(LADDER_BAD_SCHEDULE_JOB_ID, RejectReason::Malformed)
+    }
+
+    /// Every `Status.headroom` the solver sent is a finite fraction in
+    /// `0.0..=1.0`. An unset headroom passes: reporting it is optional.
+    #[must_use]
+    pub fn headroom_conformant(&self) -> bool {
+        self.statuses
+            .iter()
+            .filter_map(|s| s.headroom)
+            .all(|h| (0.0..=1.0).contains(&h))
+    }
+
+    /// A solver whose `Status` carried `limit_reached` refused the next job
+    /// with `OVERLOADED`: the probe job drew that `Reject` and no `Result`.
+    /// Passes when the walk never saw `limit_reached` and sent no probe.
+    #[must_use]
+    pub fn limit_conformant(&self) -> bool {
+        !self.limit_probe_sent
+            || (self.has_reject(LIMIT_JOB_ID, RejectReason::Overloaded)
+                && !self.results.iter().any(|r| r.job_id == LIMIT_JOB_ID))
+    }
+
     /// Highest `abandoned_generation` any `Status` reported.
     #[must_use]
     pub fn abandoned_watermark(&self) -> u64 {
@@ -481,17 +678,50 @@ impl DriverReport {
                 },
                 self.warm_start_conformant(),
             ),
+            (
+                if self.speaks_beta_ladder() {
+                    "beta ladder"
+                } else {
+                    "beta ladder (version 2 session, not sent)"
+                },
+                self.ladder_conformant(),
+            ),
             ("ping ack", self.ping_acked),
             ("cancel ack", self.cancel_acked),
             ("cancellation honoured", self.live_cancel_conformant()),
+            ("headroom in range", self.headroom_conformant()),
+            (
+                if self.limit_probe_sent {
+                    "limit refuses with OVERLOADED"
+                } else {
+                    "limit refuses with OVERLOADED (no limit reported)"
+                },
+                self.limit_conformant(),
+            ),
             ("credit ledger", self.credit_ledger_balanced()),
             (
                 if advertises_lease(self.hello.as_ref()) {
                     "salt lease"
                 } else {
-                    "salt lease (not advertised, skipped)"
+                    "salt lease (not advertised, must be rejected)"
                 },
                 self.lease_conformant(),
+            ),
+            (
+                if advertises_iqm(self.hello.as_ref()) {
+                    "IQM job scored"
+                } else {
+                    "IQM job (not advertised, must be rejected)"
+                },
+                self.iqm_conformant(),
+            ),
+            (
+                if advertises_calibrate(self.hello.as_ref()) {
+                    "calibrate answered once"
+                } else {
+                    "calibrate (not advertised, not sent)"
+                },
+                self.calibrate_conformant(),
             ),
             ("clean stream end", self.terminal == Terminal::Closed),
             ("no phase timed out", self.timed_out_phases.is_empty()),
@@ -502,6 +732,12 @@ impl DriverReport {
         let _ = writeln!(out, "  stream ended: {:?}", self.terminal);
         if let Some(lease) = &self.lease {
             let _ = writeln!(out, "  lease: {lease:?}");
+        }
+        if let Some(iqm) = &self.iqm {
+            let _ = writeln!(out, "  iqm: {iqm:?}");
+        }
+        for done in &self.calibrate_dones {
+            let _ = writeln!(out, "  calibrate: {done:?}");
         }
         if !self.timed_out_phases.is_empty() {
             let _ = writeln!(
@@ -546,6 +782,9 @@ pub(crate) struct ScoreSpec {
 )]
 pub(crate) struct SessionOutcome {
     lease: Option<LeaseOutcome>,
+    iqm: Option<IqmOutcome>,
+    calibrate_deadline_ms: Option<u64>,
+    calibrate_dones: Vec<ObservedCalibrateDone>,
     lease_salts: HashSet<Vec<u8>>,
     lease_refund_messages: u32,
     handshake_ok: bool,
@@ -558,6 +797,7 @@ pub(crate) struct SessionOutcome {
     pub(crate) statuses: Vec<MinerStatus>,
     cancel_acked: bool,
     ping_acked: bool,
+    limit_probe_sent: bool,
     capabilities_received: Option<Capabilities>,
     cancelled_watermark: u64,
     fatal: Option<(i32, String)>,
@@ -598,9 +838,13 @@ pub(crate) enum ScriptKind {
     /// The full conformance walk: handshake, capabilities, ping, jobs,
     /// rejects, cancellation, shutdown.
     Full,
-    /// Send a `Welcome` with an unsupported `protocol_version` and observe how
-    /// the miner rejects it (expected: `Fatal` + exit `ConfigInvalid`).
+    /// Send a `Welcome` on the supported version the miner does not speak and
+    /// observe how the miner rejects it (expected: `Fatal` + exit
+    /// `ConfigInvalid`).
     BadWelcome,
+    /// Handshake, then a `Configure` whose beta range is not valid (expected:
+    /// `Fatal` + exit `ConfigInvalid`, and no `Ready`).
+    BadConfigure,
     /// Handshake, one valid job, then wait. No `Shutdown`. A miner that ends
     /// the session after a device fault closes on its own. A miner that keeps
     /// reading hangs until the harness timeout.
@@ -614,6 +858,9 @@ pub(crate) enum ScriptKind {
     /// coordinator that refused the session token (expected: exit
     /// `TokenRejected`).
     CloseBeforeWelcome,
+    /// Handshake, then one `Calibrate` even to a miner that does not list the
+    /// feature, then `Shutdown`.
+    Calibrate,
 }
 
 /// A scripted session that `MockCoordinator` plays against each connecting
@@ -636,7 +883,9 @@ impl ScriptKind {
                 match self {
                     Self::Full => run_script(&mut inbound, &tx).await,
                     Self::BadWelcome => run_script_bad_welcome(&mut inbound, &tx).await,
+                    Self::BadConfigure => run_script_bad_configure(&mut inbound, &tx).await,
                     Self::OneJobThenWait => run_script_one_job(&mut inbound, &tx).await,
+                    Self::Calibrate => run_script_calibrate(&mut inbound, &tx).await,
                     // These two take the sender by value: dropping it is the whole
                     // point of the script, and a borrow cannot close the stream.
                     Self::CloseAfterWelcome => {
@@ -909,6 +1158,8 @@ pub(crate) fn configure() -> Configure {
         heartbeat_s: 15,
         reconnect_window_s: 60,
         backend_toml: format!("num_sweeps = {CONFIGURED_SWEEPS}\n"),
+        beta_range: None,
+        beta_schedule: 0,
     }
 }
 
@@ -921,6 +1172,7 @@ fn job_at(job_id: &[u8], deadline_ms: u64, generation: u64, ising: IsingProblem)
         deadline_ms,
         ising: Some(ising),
         provenance: None,
+        iqm: None,
     }
 }
 
@@ -937,6 +1189,38 @@ fn job_kind(job_id: &[u8], deadline_ms: u64, kind: JobKind, ising: IsingProblem)
         deadline_ms,
         ising: Some(ising),
         provenance: None,
+        iqm: None,
+    }
+}
+
+/// The `Welcome` for the solver whose `Hello` is in `outcome`. The driver is a
+/// coordinator that supports both protocol versions, so it answers with the
+/// version the solver speaks. A `Hello` with any other version already failed
+/// the handshake grade, and gets the current version: that is how a
+/// coordinator refuses it, because the solver answers a `Welcome` on a version
+/// it does not speak with `Fatal`.
+pub(crate) fn welcome(outcome: &SessionOutcome) -> Welcome {
+    let spoken = outcome
+        .hello
+        .as_ref()
+        .and_then(|h| h.capabilities.as_ref())
+        .map(|c| c.protocol_version)
+        .filter(|v| COORDINATOR_PROTOCOL_VERSIONS.contains(v));
+    Welcome {
+        protocol_version: spoken.unwrap_or(PROTOCOL_VERSION),
+    }
+}
+
+/// A `Welcome` the solver whose `Hello` is in `outcome` must reject: the
+/// supported version that is not the one [`welcome`] answers with.
+fn mismatched_welcome(outcome: &SessionOutcome) -> Welcome {
+    let spoken = welcome(outcome).protocol_version;
+    let other = COORDINATOR_PROTOCOL_VERSIONS
+        .into_iter()
+        .find(|v| *v != spoken)
+        .unwrap_or(0);
+    Welcome {
+        protocol_version: other,
     }
 }
 
@@ -954,7 +1238,7 @@ pub(crate) async fn read_hello(
             outcome.handshake_ok = h.session_token == "test-token"
                 && h.capabilities
                     .as_ref()
-                    .is_some_and(|c| c.protocol_version == 2);
+                    .is_some_and(|c| COORDINATOR_PROTOCOL_VERSIONS.contains(&c.protocol_version));
             outcome.hello = Some(h);
             true
         }
@@ -985,8 +1269,10 @@ fn fold(outcome: &mut SessionOutcome, m: miner_msg::Msg) {
         miner_msg::Msg::Ready(_) => outcome.ready_received = true,
         miner_msg::Msg::JobRequest(jr) => {
             outcome.job_request_credits.push(jr.credits);
+            // The refund after `LeaseDone` is the lease's own. The limit probe
+            // runs after the lease phase and draws a refund of its own.
             if let Some(lease) = &mut outcome.lease {
-                if lease.lease_done.is_some() {
+                if lease.lease_done.is_some() && !outcome.limit_probe_sent {
                     outcome.lease_refund_messages += 1;
                     lease.credit_refunded = jr.credits == 1 && outcome.lease_refund_messages == 1;
                 }
@@ -1006,6 +1292,16 @@ fn fold(outcome: &mut SessionOutcome, m: miner_msg::Msg) {
                     if verified && lease.lease_done.is_none() && outcome.lease_salts.insert(r.salt)
                     {
                         lease.results_verified += 1;
+                    }
+                }
+            }
+        }
+        miner_msg::Msg::Result(r) if r.job_id == IQM_JOB_ID && outcome.iqm.is_some() => {
+            if let Some(iqm) = &mut outcome.iqm {
+                match grade_iqm_result(&r) {
+                    Ok(solutions) => iqm.solutions += solutions,
+                    Err(defect) => {
+                        let _ = iqm.defect.get_or_insert(defect);
                     }
                 }
             }
@@ -1058,8 +1354,278 @@ fn fold(outcome: &mut SessionOutcome, m: miner_msg::Msg) {
                 }
             }
         }
+        miner_msg::Msg::CalibrateDone(done) => {
+            outcome.calibrate_dones.push(ObservedCalibrateDone {
+                outcome: done.outcome,
+                summary: done.summary,
+                received_unix_ms: now_unix_ms(),
+            });
+        }
         miner_msg::Msg::Hello(_) => {}
     }
+}
+
+/// The feature string a solver lists in `Capabilities.features` when it serves
+/// the `Calibrate` exchange. Mirrors `quip_solver_core::CALIBRATE_FEATURE`.
+pub const CALIBRATE_FEATURE: &str = "calibrate";
+
+fn advertises_calibrate(hello: Option<&Hello>) -> bool {
+    hello
+        .and_then(|h| h.capabilities.as_ref())
+        .is_some_and(|c| c.features.iter().any(|f| f == CALIBRATE_FEATURE))
+}
+
+/// The walk's `Calibrate`: two reference instances on the session topology.
+/// It carries no family, because the walk grades the exchange and not the
+/// tuning.
+fn calibrate_request(deadline_ms: u64) -> Calibrate {
+    Calibrate {
+        family: None,
+        instances: vec![
+            CalibrationInstance {
+                id: "reference-0".into(),
+                nonce: vec![1; 32],
+                achieved_energy_milli: -9_000,
+                max_energy_milli: -8_000,
+            },
+            CalibrationInstance {
+                id: "reference-1".into(),
+                nonce: vec![2; 32],
+                achieved_energy_milli: -9_500,
+                max_energy_milli: -8_000,
+            },
+        ],
+        deadline_ms,
+    }
+}
+
+/// Send one `Calibrate` and wait for its `CalibrateDone`.
+async fn run_calibrate(
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+    inbound: &mut Streaming<MinerMsg>,
+    outcome: &mut SessionOutcome,
+) {
+    let deadline_ms = now_unix_ms() + CALIBRATE_BUDGET_MS;
+    outcome.calibrate_deadline_ms = Some(deadline_ms);
+    let _ = send(
+        tx,
+        coord_msg::Msg::Calibrate(calibrate_request(deadline_ms)),
+    )
+    .await;
+    let _ = read_until(inbound, outcome, "calibrate->calibrate-done", |o| {
+        !o.calibrate_dones.is_empty()
+    })
+    .await;
+}
+
+fn advertises_iqm(hello: Option<&Hello>) -> bool {
+    hello
+        .and_then(|h| h.capabilities.as_ref())
+        .is_some_and(|c| c.supported_kinds.contains(&(JobKind::IqmSample as i32)))
+}
+
+/// The walk's integer quadratic model: three variables on a path, mixed
+/// signs, I32 milli coefficients.
+fn iqm_problem() -> IqmProblem {
+    IqmProblem {
+        edges: Some(EdgeList {
+            u: vec![0, 1],
+            v: vec![1, 2],
+        }),
+        upper_bounds: vec![3, 1, 5],
+        encoding: quip_proto::v1::CoefficientEncoding::I32 as i32,
+        scale: 1000,
+        h: encode_i32_le(&[-1000, 500, -250]),
+        j: encode_i32_le(&[750, -1500]),
+        num_reads: 2,
+        num_sweeps: 0,
+    }
+}
+
+/// The consensus energy of `values` under [`iqm_problem`], in milli.
+fn iqm_score(values: &[u32]) -> Result<i64, String> {
+    let problem = iqm_problem();
+    let h = decode_i32_le(&problem.h).map_err(|e| e.to_string())?;
+    let j = decode_i32_le(&problem.j).map_err(|e| e.to_string())?;
+    let edges: Vec<(usize, usize)> = problem.edges.as_ref().map_or_else(Vec::new, |e| {
+        e.u.iter()
+            .zip(&e.v)
+            .map(|(&u, &v)| (u as usize, v as usize))
+            .collect()
+    });
+    Ok(iqm_energy_from_milli(values, &h, &j, &edges))
+}
+
+/// Check one IQM `Result`: a `SamplerMeta`, at least one solution, and each
+/// solution's values within the bounds and scoring to its reported energy.
+/// Returns the solution count.
+fn grade_iqm_result(r: &quip_proto::v1::Result) -> Result<usize, String> {
+    let problem = iqm_problem();
+    if r.meta.is_none() {
+        return Err("the IQM Result has no SamplerMeta".into());
+    }
+    if r.solutions.is_empty() {
+        return Err("the IQM Result has no solutions".into());
+    }
+    for (index, solution) in r.solutions.iter().enumerate() {
+        if solution.values.len() != problem.upper_bounds.len() {
+            return Err(format!(
+                "solution {index} has {} values for {} variables",
+                solution.values.len(),
+                problem.upper_bounds.len()
+            ));
+        }
+        if let Some(variable) = solution
+            .values
+            .iter()
+            .zip(&problem.upper_bounds)
+            .position(|(x, bound)| x > bound)
+        {
+            return Err(format!(
+                "solution {index} sets variable {variable} above its bound"
+            ));
+        }
+        let rescored = iqm_score(&solution.values)?;
+        if solution.energy_milli != rescored {
+            return Err(format!(
+                "solution {index} reports energy_milli {}, its values score {rescored}",
+                solution.energy_milli
+            ));
+        }
+    }
+    Ok(r.solutions.len())
+}
+
+fn speaks_beta_ladder(hello: Option<&Hello>) -> bool {
+    hello
+        .and_then(|h| h.capabilities.as_ref())
+        .is_some_and(|c| supports_beta_ladder(c.protocol_version))
+}
+
+fn advertises_linear_schedule(hello: Option<&Hello>) -> bool {
+    hello
+        .and_then(|h| h.capabilities.as_ref())
+        .is_some_and(|c| c.features.iter().any(|f| f == LINEAR_SCHEDULE_FEATURE))
+}
+
+/// `valid_ising` with a beta range and a schedule of its own.
+fn ladder_ising(range: Option<(f64, f64)>, schedule: i32) -> IsingProblem {
+    IsingProblem {
+        beta_range: range.map(|(hot, cold)| BetaRange { hot, cold }),
+        beta_schedule: schedule,
+        ..valid_ising()
+    }
+}
+
+/// The beta ladder, in a version 3 session only: a version 2 solver drops the
+/// fields unread and starts the session again on a second `Configure`, so the
+/// walk sends it neither.
+///
+/// A later `Configure` sets a session range, five jobs follow, and one more
+/// `Configure` clears the range again. The barrier is one credit per job. A
+/// solver that answers the later `Configure` with a second grant leaves the
+/// ledger with more credits than jobs.
+///
+/// Both later `Configure` messages leave `backend_toml` empty. A solver that
+/// takes its sweep count from them reports the default from then on, and
+/// fails [`DriverReport::sweeps_honoured`].
+async fn run_ladder(
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+    inbound: &mut Streaming<MinerMsg>,
+    outcome: &mut SessionOutcome,
+    deadline_ms: u64,
+) {
+    if !speaks_beta_ladder(outcome.hello.as_ref()) {
+        return;
+    }
+    let _ = send(
+        tx,
+        coord_msg::Msg::Configure(Configure {
+            beta_range: Some(BetaRange {
+                hot: 0.5,
+                cold: 4.0,
+            }),
+            ..Configure::default()
+        }),
+    )
+    .await;
+    let unspecified = BetaSchedule::Unspecified as i32;
+    let solved = [
+        (LADDER_DEFAULT_JOB_ID, ladder_ising(None, unspecified)),
+        (
+            LADDER_JOB_ID,
+            ladder_ising(Some((0.25, 8.0)), BetaSchedule::Geometric as i32),
+        ),
+        // Solved or rejected, by what the solver lists. A spec is on file
+        // either way, so a Result is re-scored.
+        (
+            LADDER_LINEAR_JOB_ID,
+            ladder_ising(None, BetaSchedule::Linear as i32),
+        ),
+    ];
+    for (job_id, ising) in solved {
+        let _ = dispatch(
+            tx,
+            outcome,
+            job(job_id, deadline_ms, ising),
+            Some(valid_spec()),
+        )
+        .await;
+    }
+    let refused = [
+        (
+            LADDER_BAD_RANGE_JOB_ID,
+            ladder_ising(Some((4.0, 0.5)), unspecified),
+        ),
+        (LADDER_BAD_SCHEDULE_JOB_ID, ladder_ising(None, 99)),
+    ];
+    for (job_id, ising) in refused {
+        let _ = dispatch(tx, outcome, job(job_id, deadline_ms, ising), None).await;
+    }
+    let _ = send(tx, coord_msg::Msg::Configure(Configure::default())).await;
+    let expect_credits = outcome.jobs_dispatched as u64;
+    let _ = read_until(inbound, outcome, "beta-ladder", |o| {
+        o.credits_refunded() >= expect_credits
+    })
+    .await;
+}
+
+/// Send one `IQM_SAMPLE` job and wait for its terminal reply and its credit.
+/// A miner that advertises the kind must solve it; any other must reject it
+/// with `UNSUPPORTED_KIND`. Generation 0, so the earlier `Cancel` cannot
+/// cover it.
+async fn run_iqm(
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+    inbound: &mut Streaming<MinerMsg>,
+    outcome: &mut SessionOutcome,
+    deadline_ms: u64,
+) {
+    if advertises_iqm(outcome.hello.as_ref()) {
+        outcome.iqm = Some(IqmOutcome::default());
+    }
+    let _ = dispatch(
+        tx,
+        outcome,
+        Job {
+            job_id: IQM_JOB_ID.to_vec(),
+            kind: JobKind::IqmSample as i32,
+            generation: 0,
+            deadline_ms,
+            iqm: Some(iqm_problem()),
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    let expect_credits = outcome.jobs_dispatched as u64;
+    let _ = read_until(inbound, outcome, "iqm-job", |o| {
+        let answered = o.rejects.iter().any(|r| r.job_id == IQM_JOB_ID)
+            || o.iqm
+                .as_ref()
+                .is_some_and(|iqm| iqm.solutions > 0 || iqm.defect.is_some());
+        answered && o.credits_refunded() >= expect_credits
+    })
+    .await;
 }
 
 fn advertises_lease(hello: Option<&Hello>) -> bool {
@@ -1145,6 +1711,44 @@ async fn run_lease(
     .is_err()
     {
         outcome.timed_out_phases.push("salt-lease".to_owned());
+    }
+}
+
+/// Send one lease to a miner that does not advertise `ISING_GENERATE` and wait
+/// for its `Reject`. The lease is valid in every other respect, so the only
+/// ground to refuse it is its kind.
+async fn run_declined_lease(
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+    inbound: &mut Streaming<MinerMsg>,
+    outcome: &mut SessionOutcome,
+    budget: Duration,
+) {
+    let _ = send(tx, coord_msg::Msg::Topology(lease_topology())).await;
+    let _ = send(tx, coord_msg::Msg::SetTarget(lease_target())).await;
+    let _ = dispatch(
+        tx,
+        outcome,
+        Job {
+            job_id: LEASE_JOB_ID.to_vec(),
+            kind: JobKind::IsingGenerate as i32,
+            generation: CANCEL_GENERATION + 1,
+            generator: Some(lease_generator()),
+            deadline_ms: 0,
+            ..Default::default()
+        },
+        None,
+    )
+    .await;
+    if tokio::time::timeout(
+        budget,
+        read_until(inbound, outcome, "declined-lease", |o| {
+            o.rejects.iter().any(|r| r.job_id == LEASE_JOB_ID)
+        }),
+    )
+    .await
+    .is_err()
+    {
+        outcome.timed_out_phases.push("declined-lease".to_owned());
     }
 }
 
@@ -1236,14 +1840,7 @@ async fn run_script(
     // 2. Handshake response, configuration, and the dense topology. The
     //    barrier is Ready plus the initial credit grant: no job may be sent
     //    before the miner has said it can take one.
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
     let _ = send(tx, coord_msg::Msg::Configure(configure())).await;
@@ -1254,6 +1851,12 @@ async fn run_script(
     .await;
     if outcome.stream_ended() {
         return outcome;
+    }
+
+    // 2b. Calibrate, only to a miner that lists the feature: after Topology
+    //     and before the first job, the driver waits for the CalibrateDone.
+    if advertises_calibrate(outcome.hello.as_ref()) {
+        run_calibrate(tx, inbound, &mut outcome).await;
     }
 
     // 3. GetCapabilities -> Capabilities. Sent on its own so the reply cannot
@@ -1403,6 +2006,9 @@ async fn run_script(
     })
     .await;
 
+    // 8b. The beta ladder, in a version 3 session only.
+    run_ladder(tx, inbound, &mut outcome, future).await;
+
     // 9. Live-generation cancel: dispatch a job and immediately cancel its own
     //    generation. Whether the sampler finishes first is a race no external
     //    driver can win, so this grades the outcomes that are wrong either
@@ -1447,21 +2053,61 @@ async fn run_script(
     })
     .await;
 
+    // 10b. One IQM_SAMPLE job: solved by a miner that advertises the kind,
+    //      rejected as UNSUPPORTED_KIND by any other. Before the lease, whose
+    //      refund accounting counts every credit after `LeaseDone`.
+    run_iqm(tx, inbound, &mut outcome, future).await;
+
     // 11. Generation runs above the cancellation watermark from the plain jobs.
     if advertises_lease(outcome.hello.as_ref()) {
         run_lease(tx, inbound, &mut outcome, PHASE_TIMEOUT).await;
+    } else {
+        run_declined_lease(tx, inbound, &mut outcome, PHASE_TIMEOUT).await;
     }
 
-    // 12. Shutdown -> miner flushes and exits 0, closing its send stream.
+    // 12. Limit probe. A solver that reports `limit_reached` refuses new work
+    //      with OVERLOADED, so this final Ping reads the flag and, when it is set,
+    //      one more job must draw that Reject. Sent after every job the walk
+    //      needs a Result or a lease for, so a solver that has reached a
+    //      limit still serves them.
+    let before = outcome.statuses.len();
+    let _ = send(tx, coord_msg::Msg::Ping(Ping {})).await;
+    let _ = read_until(inbound, &mut outcome, "limit-probe->status", |o| {
+        o.statuses.len() > before
+    })
+    .await;
+    if outcome
+        .statuses
+        .get(before..)
+        .is_some_and(|new| new.iter().any(|s| s.limit_reached))
+    {
+        outcome.limit_probe_sent = true;
+        let _ = dispatch(
+            tx,
+            &mut outcome,
+            job_at(LIMIT_JOB_ID, future, CANCEL_GENERATION + 1, valid_ising()),
+            Some(valid_spec()),
+        )
+        .await;
+        let expect_credits = outcome.jobs_dispatched as u64;
+        let _ = read_until(inbound, &mut outcome, "limit-probe-job", |o| {
+            o.credits_refunded() >= expect_credits
+        })
+        .await;
+    }
+
+    // 13. Shutdown -> miner flushes and exits 0, closing its send stream.
     let _ = send(tx, coord_msg::Msg::Shutdown(Shutdown { grace_ms: 1000 })).await;
     drain_to_end(inbound, &mut outcome).await;
 
     outcome
 }
 
-/// Handshake, then send a `Welcome` advertising an unsupported protocol
-/// version. A conformant miner rejects this cleanly: it emits `Fatal` and
-/// disconnects instead of proceeding to `Configure`.
+/// Handshake, then send a `Welcome` with the supported version the solver
+/// does not speak. A conformant miner rejects this cleanly: it emits `Fatal`
+/// and disconnects instead of proceeding to `Configure`. The other supported
+/// version is the strict case: a solver that accepts any version a coordinator
+/// supports would pass a check against an unsupported one.
 async fn run_script_bad_welcome(
     inbound: &mut Streaming<MinerMsg>,
     tx: &mpsc::Sender<Result<CoordMsg, Status>>,
@@ -1472,16 +2118,40 @@ async fn run_script_bad_welcome(
         return outcome;
     }
 
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 1,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(mismatched_welcome(&outcome))).await {
         return outcome;
     }
+
+    drain_to_end(inbound, &mut outcome).await;
+    outcome
+}
+
+/// Handshake, then a `Configure` whose beta range has its cold end below its
+/// hot end. A conformant version 3 miner sends `Fatal` and exits 64 without a
+/// `Ready`. Sampling every model on a ladder nobody chose is the alternative.
+async fn run_script_bad_configure(
+    inbound: &mut Streaming<MinerMsg>,
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+) -> SessionOutcome {
+    let mut outcome = SessionOutcome::default();
+
+    if !read_hello(inbound, &mut outcome).await {
+        return outcome;
+    }
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
+        return outcome;
+    }
+    let _ = send(
+        tx,
+        coord_msg::Msg::Configure(Configure {
+            beta_range: Some(BetaRange {
+                hot: 4.0,
+                cold: 0.5,
+            }),
+            ..configure()
+        }),
+    )
+    .await;
 
     drain_to_end(inbound, &mut outcome).await;
     outcome
@@ -1500,14 +2170,7 @@ async fn run_script_one_job(
         return outcome;
     }
 
-    if !send(
-        tx,
-        coord_msg::Msg::Welcome(Welcome {
-            protocol_version: 2,
-        }),
-    )
-    .await
-    {
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
     let _ = send(tx, coord_msg::Msg::Configure(configure())).await;
@@ -1526,6 +2189,32 @@ async fn run_script_one_job(
     )
     .await;
 
+    drain_to_end(inbound, &mut outcome).await;
+    outcome
+}
+
+/// Handshake, one `Calibrate` whatever the miner lists, then `Shutdown`.
+async fn run_script_calibrate(
+    inbound: &mut Streaming<MinerMsg>,
+    tx: &mpsc::Sender<Result<CoordMsg, Status>>,
+) -> SessionOutcome {
+    let mut outcome = SessionOutcome::default();
+
+    if !read_hello(inbound, &mut outcome).await {
+        return outcome;
+    }
+
+    if !send(tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
+        return outcome;
+    }
+    let _ = send(tx, coord_msg::Msg::Configure(configure())).await;
+    let _ = send(tx, coord_msg::Msg::Topology(dense_topology())).await;
+    let _ = read_until(inbound, &mut outcome, "configure->ready", |o| {
+        o.ready_received && !o.job_request_credits.is_empty()
+    })
+    .await;
+    run_calibrate(tx, inbound, &mut outcome).await;
+    let _ = send(tx, coord_msg::Msg::Shutdown(Shutdown { grace_ms: 1000 })).await;
     drain_to_end(inbound, &mut outcome).await;
     outcome
 }
@@ -1555,15 +2244,7 @@ async fn run_script_close(
         return outcome;
     }
 
-    if send_welcome
-        && !send(
-            &tx,
-            coord_msg::Msg::Welcome(Welcome {
-                protocol_version: 2,
-            }),
-        )
-        .await
-    {
+    if send_welcome && !send(&tx, coord_msg::Msg::Welcome(welcome(&outcome))).await {
         return outcome;
     }
 
@@ -1744,10 +2425,15 @@ pub(crate) async fn run_miner(
 ///
 /// `socket` is a `unix://<path>` URI; the same value is passed to the miner via
 /// `--quip-coordinator`.
-async fn drive_miner_with_script(bin_path: &str, socket: &str, script: ScriptKind) -> DriverReport {
+async fn drive_miner_with_script(
+    bin_path: &str,
+    extra_args: &[&str],
+    socket: &str,
+    script: ScriptKind,
+) -> DriverReport {
     let (outcome, exit_code, stderr) = run_miner(
         bin_path,
-        &[],
+        extra_args,
         socket,
         script.into_script(),
         CHILD_TIMEOUT,
@@ -1756,6 +2442,9 @@ async fn drive_miner_with_script(bin_path: &str, socket: &str, script: ScriptKin
     .await;
     DriverReport {
         lease: outcome.lease,
+        iqm: outcome.iqm,
+        calibrate_deadline_ms: outcome.calibrate_deadline_ms,
+        calibrate_dones: outcome.calibrate_dones,
         handshake_ok: outcome.handshake_ok,
         hello: outcome.hello,
         ready_received: outcome.ready_received,
@@ -1766,6 +2455,7 @@ async fn drive_miner_with_script(bin_path: &str, socket: &str, script: ScriptKin
         statuses: outcome.statuses,
         cancel_acked: outcome.cancel_acked,
         ping_acked: outcome.ping_acked,
+        limit_probe_sent: outcome.limit_probe_sent,
         capabilities_received: outcome.capabilities_received,
         cancelled_watermark: outcome.cancelled_watermark,
         fatal: outcome.fatal,
@@ -1778,32 +2468,56 @@ async fn drive_miner_with_script(bin_path: &str, socket: &str, script: ScriptKin
 
 /// Run the full conformance walk against `bin_path`.
 pub async fn drive_miner(bin_path: &str, socket: &str) -> DriverReport {
-    drive_miner_with_script(bin_path, socket, ScriptKind::Full).await
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::Full).await
+}
+
+/// Run the full conformance walk against `bin_path`, which the driver starts
+/// with `extra_args` before its own `--quip-coordinator` argument.
+pub async fn drive_miner_with_args(
+    bin_path: &str,
+    extra_args: &[&str],
+    socket: &str,
+) -> DriverReport {
+    drive_miner_with_script(bin_path, extra_args, socket, ScriptKind::Full).await
 }
 
 /// Send a `Welcome` with an unsupported `protocol_version` and observe how
 /// `bin_path` rejects it. A conformant miner exits `ConfigInvalid` (64) and
 /// sends a `Fatal` before disconnecting.
 pub async fn drive_miner_bad_welcome(bin_path: &str, socket: &str) -> DriverReport {
-    drive_miner_with_script(bin_path, socket, ScriptKind::BadWelcome).await
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::BadWelcome).await
+}
+
+/// Send a version 3 miner a `Configure` whose beta range is not valid. Grade
+/// it with [`DriverReport::bad_configure_conformant`].
+pub async fn drive_miner_bad_configure(bin_path: &str, socket: &str) -> DriverReport {
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::BadConfigure).await
 }
 
 /// Handshake, one valid job, then wait. Does not send `Shutdown`.
 pub async fn drive_miner_one_job(bin_path: &str, socket: &str) -> DriverReport {
-    drive_miner_with_script(bin_path, socket, ScriptKind::OneJobThenWait).await
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::OneJobThenWait).await
 }
 
 /// Answer `Hello` with `Welcome`, then drop the stream without `Shutdown`.
 /// A conformant miner treats the vanished coordinator as a failure and exits
 /// `InternalFatal` (70), not `Clean`.
 pub async fn drive_miner_close_after_welcome(bin_path: &str, socket: &str) -> DriverReport {
-    drive_miner_with_script(bin_path, socket, ScriptKind::CloseAfterWelcome).await
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::CloseAfterWelcome).await
 }
 
 /// Read `Hello`, then drop the stream without ever sending `Welcome`.
 /// A conformant miner exits `TokenRejected` (77).
 pub async fn drive_miner_close_before_welcome(bin_path: &str, socket: &str) -> DriverReport {
-    drive_miner_with_script(bin_path, socket, ScriptKind::CloseBeforeWelcome).await
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::CloseBeforeWelcome).await
+}
+
+/// Send one `Calibrate` to `bin_path` even when it does not list the
+/// `calibrate` feature, which the full walk never does. Grade it with
+/// [`DriverReport::unlisted_calibrate_conformant`]: the Rust SDK answers such a
+/// `Calibrate` with outcome `FAILED`.
+pub async fn drive_miner_unlisted_calibrate(bin_path: &str, socket: &str) -> DriverReport {
+    drive_miner_with_script(bin_path, &[], socket, ScriptKind::Calibrate).await
 }
 
 /// Exit code a miner must use when it refuses a `Welcome` it cannot speak.
@@ -1831,6 +2545,16 @@ impl DriverReport {
                 .as_ref()
                 .is_some_and(|(code, _)| *code == EXIT_CONFIG_INVALID)
             && self.results.is_empty()
+    }
+
+    /// Verdict for [`drive_miner_bad_configure`]: a version 3 miner explains
+    /// itself with `Fatal`, exits 64, and never says `Ready`. A `Ready` would
+    /// mean it took the session on a ladder the coordinator did not ask for.
+    ///
+    /// Not a verdict for a version 2 miner, which does not read the field.
+    #[must_use]
+    pub fn bad_configure_conformant(&self) -> bool {
+        self.bad_welcome_conformant() && !self.ready_received
     }
 
     /// Verdict for [`drive_miner_close_after_welcome`]: a coordinator that
@@ -1870,6 +2594,9 @@ mod tests {
     fn bare_report() -> DriverReport {
         DriverReport {
             lease: None,
+            iqm: None,
+            calibrate_deadline_ms: None,
+            calibrate_dones: vec![],
             handshake_ok: true,
             hello: None,
             ready_received: false,
@@ -1880,6 +2607,7 @@ mod tests {
             statuses: vec![],
             cancel_acked: false,
             ping_acked: false,
+            limit_probe_sent: false,
             capabilities_received: None,
             cancelled_watermark: 0,
             fatal: None,
@@ -1896,6 +2624,32 @@ mod tests {
             session_token: "test-token".into(),
             capabilities: Some(caps(backend)),
         }
+    }
+
+    /// The driver is a coordinator on both versions: it answers a solver on
+    /// its own version, and any other `Hello` on the current one.
+    #[test]
+    fn welcome_echoes_a_supported_version_and_defaults_to_the_current_one() {
+        let welcome_for = |version: Option<u32>| {
+            let hello = version.map(|protocol_version| Hello {
+                capabilities: Some(Capabilities {
+                    protocol_version,
+                    ..caps("cpu")
+                }),
+                ..Default::default()
+            });
+            let outcome = SessionOutcome {
+                hello,
+                ..Default::default()
+            };
+            welcome(&outcome).protocol_version
+        };
+        for supported in COORDINATOR_PROTOCOL_VERSIONS {
+            assert_eq!(welcome_for(Some(supported)), supported);
+        }
+        assert_eq!(welcome_for(Some(1)), PROTOCOL_VERSION);
+        assert_eq!(welcome_for(Some(PROTOCOL_VERSION + 1)), PROTOCOL_VERSION);
+        assert_eq!(welcome_for(None), PROTOCOL_VERSION);
     }
 
     fn caps(backend: &str) -> Capabilities {
@@ -1917,6 +2671,7 @@ mod tests {
             solver_id: String::new(),
             generated_families: vec![],
             accepted_families: vec![],
+            solve_options: vec![],
         }
     }
 
@@ -1927,6 +2682,23 @@ mod tests {
             jobs_done: 0,
             abandoned_generation: abandoned,
             sampler_stats: HashMap::new(),
+            headroom: None,
+            limit_reached: false,
+        }
+    }
+
+    fn limited_status(headroom: Option<f64>, limit_reached: bool) -> MinerStatus {
+        MinerStatus {
+            headroom,
+            limit_reached,
+            ..status(0)
+        }
+    }
+
+    fn limit_reject(reason: RejectReason) -> ObservedReject {
+        ObservedReject {
+            job_id: LIMIT_JOB_ID.to_vec(),
+            reason: reason as i32,
         }
     }
 
@@ -1953,8 +2725,8 @@ mod tests {
         r.hello = Some(hello("mock"));
         r.ready_received = true;
         // Grant of 3, then one refund per dispatched job.
-        r.job_request_credits = vec![3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
-        r.jobs_dispatched = 10;
+        r.job_request_credits = vec![3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+        r.jobs_dispatched = 12;
         r.results = full_results();
         r.rejects = vec![
             ObservedReject {
@@ -1973,6 +2745,16 @@ mod tests {
                 job_id: b"job-old".to_vec(),
                 reason: RejectReason::Expired as i32,
             },
+            // The report advertises no lease, so the driver sent one anyway.
+            ObservedReject {
+                job_id: LEASE_JOB_ID.to_vec(),
+                reason: RejectReason::UnsupportedKind as i32,
+            },
+            // Nor IQM_SAMPLE, so the driver sent one IQM job anyway.
+            ObservedReject {
+                job_id: IQM_JOB_ID.to_vec(),
+                reason: RejectReason::UnsupportedKind as i32,
+            },
         ];
         r.statuses = vec![status(1), status(CANCEL_GENERATION)];
         r.cancel_acked = true;
@@ -1983,11 +2765,151 @@ mod tests {
         r
     }
 
+    /// The ladder rows a version 3 solver that lists no linear schedule owes.
+    fn ladder_report() -> DriverReport {
+        let mut r = conformant_report();
+        let mut hello = hello("mock");
+        hello.capabilities.as_mut().unwrap().protocol_version = PROTOCOL_VERSION;
+        r.capabilities_received = hello.capabilities.clone();
+        r.hello = Some(hello);
+        r.results.extend([
+            result(LADDER_DEFAULT_JOB_ID, 500, Some(500)),
+            result(LADDER_JOB_ID, 500, Some(500)),
+        ]);
+        r.rejects.extend(
+            [
+                LADDER_LINEAR_JOB_ID,
+                LADDER_BAD_RANGE_JOB_ID,
+                LADDER_BAD_SCHEDULE_JOB_ID,
+            ]
+            .map(|job_id| ObservedReject {
+                job_id: job_id.to_vec(),
+                reason: RejectReason::Malformed as i32,
+            }),
+        );
+        r.job_request_credits.extend([1; 5]);
+        r.jobs_dispatched += 5;
+        r
+    }
+
+    #[test]
+    fn the_beta_ladder_is_graded_in_a_version_three_session_only() {
+        // The base report is a version 2 session: no ladder job, and a pass.
+        let v2 = conformant_report();
+        assert!(!v2.speaks_beta_ladder());
+        assert!(
+            v2.ladder_conformant() && v2.is_conformant(),
+            "{}",
+            v2.summary()
+        );
+
+        let v3 = ladder_report();
+        assert!(v3.speaks_beta_ladder());
+        assert!(v3.is_conformant(), "{}", v3.summary());
+
+        // A version 3 solver that ignores the fields answers every job.
+        let mut ignores = ladder_report();
+        ignores
+            .rejects
+            .retain(|r| r.job_id != LADDER_BAD_RANGE_JOB_ID);
+        assert!(!ignores.ladder_conformant());
+        assert!(!ignores.is_conformant());
+
+        // Listing the feature turns the linear reject into a defect.
+        let mut lists = ladder_report();
+        let caps = lists.hello.as_mut().unwrap().capabilities.as_mut().unwrap();
+        caps.features.push(LINEAR_SCHEDULE_FEATURE.to_owned());
+        assert!(!lists.ladder_conformant());
+        lists.rejects.retain(|r| r.job_id != LADDER_LINEAR_JOB_ID);
+        lists
+            .results
+            .push(result(LADDER_LINEAR_JOB_ID, 500, Some(500)));
+        assert!(lists.ladder_conformant());
+
+        // A second grant for the later Configure breaks the ledger.
+        let mut regrants = ladder_report();
+        regrants.job_request_credits.push(3);
+        assert!(!regrants.is_conformant());
+    }
+
+    #[test]
+    fn a_bad_configure_must_not_reach_ready() {
+        let mut r = bare_report();
+        r.handshake_ok = true;
+        r.exit_code = EXIT_CONFIG_INVALID;
+        r.fatal = Some((EXIT_CONFIG_INVALID, "bad range".to_owned()));
+        assert!(r.bad_configure_conformant());
+        r.ready_received = true;
+        assert!(!r.bad_configure_conformant());
+    }
+
+    #[test]
+    fn headroom_must_stay_within_the_unit_interval() {
+        // (label, reported headroom, conformant)
+        let rows = [
+            ("unset", None, true),
+            ("empty", Some(0.0), true),
+            ("full", Some(1.0), true),
+            ("half", Some(0.5), true),
+            ("above one", Some(1.5), false),
+            ("below zero", Some(-0.1), false),
+            ("not a number", Some(f64::NAN), false),
+            ("infinite", Some(f64::INFINITY), false),
+        ];
+        for (label, headroom, conformant) in rows {
+            let mut r = conformant_report();
+            r.statuses.push(limited_status(headroom, false));
+            assert_eq!(r.headroom_conformant(), conformant, "{label}");
+            assert_eq!(r.is_conformant(), conformant, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_limit_reached_solver_must_refuse_the_probe_job_with_overloaded() {
+        // (label, probe sent, rejects for the probe job, result for it, conformant)
+        let rows = [
+            ("no probe sent", false, vec![], false, true),
+            (
+                "refused with OVERLOADED",
+                true,
+                vec![limit_reject(RejectReason::Overloaded)],
+                false,
+                true,
+            ),
+            ("no reply to the probe job", true, vec![], false, false),
+            (
+                "refused with another reason",
+                true,
+                vec![limit_reject(RejectReason::Malformed)],
+                false,
+                false,
+            ),
+            ("served the probe job", true, vec![], true, false),
+        ];
+        for (label, probe_sent, rejects, served, conformant) in rows {
+            let mut r = conformant_report();
+            r.limit_probe_sent = probe_sent;
+            if probe_sent {
+                r.statuses.push(limited_status(Some(0.0), true));
+                r.jobs_dispatched += 1;
+                r.job_request_credits.push(1);
+            }
+            r.rejects.extend(rejects);
+            if served {
+                r.results.push(result(LIMIT_JOB_ID, 0, Some(0)));
+            }
+            assert_eq!(r.limit_conformant(), conformant, "{label}");
+            assert_eq!(r.is_conformant(), conformant, "{label}");
+        }
+    }
+
     fn lease_report() -> DriverReport {
         let mut r = conformant_report();
         let caps = r.hello.as_mut().unwrap().capabilities.as_mut().unwrap();
         caps.supported_kinds.push(JobKind::IsingGenerate as i32);
         r.capabilities_received = Some(caps.clone());
+        // An advertised lease is served, not rejected.
+        r.rejects.retain(|reject| reject.job_id != LEASE_JOB_ID);
         r
     }
 
@@ -2050,7 +2972,7 @@ mod tests {
                 false,
             ),
             (
-                "an unadvertised lease without an outcome",
+                "an unadvertised lease rejected as unsupported",
                 false,
                 None,
                 true,
@@ -2078,6 +3000,232 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_unadvertised_lease_must_be_rejected_as_unsupported() {
+        let mut served = conformant_report();
+        served
+            .rejects
+            .retain(|reject| reject.job_id != LEASE_JOB_ID);
+        assert!(!served.lease_conformant(), "no reject: {served:?}");
+        assert!(!served.is_conformant());
+
+        let mut wrong = conformant_report();
+        for reject in &mut wrong.rejects {
+            if reject.job_id == LEASE_JOB_ID {
+                reject.reason = RejectReason::Malformed as i32;
+            }
+        }
+        assert!(!wrong.lease_conformant(), "wrong reason: {wrong:?}");
+
+        assert!(conformant_report().lease_conformant());
+    }
+
+    #[test]
+    fn an_unadvertised_iqm_job_must_be_rejected_as_unsupported() {
+        assert!(conformant_report().iqm_conformant());
+        assert!(conformant_report().is_conformant());
+
+        let mut served = conformant_report();
+        served.rejects.retain(|reject| reject.job_id != IQM_JOB_ID);
+        assert!(!served.iqm_conformant(), "no reject: {served:?}");
+        assert!(!served.is_conformant());
+
+        let mut wrong = conformant_report();
+        for reject in &mut wrong.rejects {
+            if reject.job_id == IQM_JOB_ID {
+                reject.reason = RejectReason::Malformed as i32;
+            }
+        }
+        assert!(!wrong.iqm_conformant(), "wrong reason: {wrong:?}");
+    }
+
+    fn calibrate_done(outcome: CalibrateOutcome, received_unix_ms: u64) -> ObservedCalibrateDone {
+        ObservedCalibrateDone {
+            outcome: outcome as i32,
+            summary: None,
+            received_unix_ms,
+        }
+    }
+
+    #[test]
+    fn an_unadvertised_calibrate_is_never_sent_or_answered() {
+        assert!(conformant_report().calibrate_conformant());
+        assert!(conformant_report().is_conformant());
+
+        let mut unsolicited = conformant_report();
+        unsolicited.calibrate_dones = vec![calibrate_done(CalibrateOutcome::Failed, 5)];
+        assert!(!unsolicited.calibrate_conformant(), "{unsolicited:?}");
+        assert!(!unsolicited.is_conformant());
+    }
+
+    #[test]
+    fn an_advertised_calibrate_needs_one_answer_on_time() {
+        let deadline = 10_000;
+        let late = deadline + CALIBRATE_DELIVERY_SLACK_MS + 1;
+        // (label, answers, conformant)
+        let rows = [
+            ("no answer", vec![], false),
+            (
+                "done early",
+                vec![calibrate_done(CalibrateOutcome::Done, 9_000)],
+                true,
+            ),
+            (
+                "failed early",
+                vec![calibrate_done(CalibrateOutcome::Failed, 9_000)],
+                true,
+            ),
+            (
+                "done within the delivery slack",
+                vec![calibrate_done(CalibrateOutcome::Done, deadline + 10)],
+                true,
+            ),
+            (
+                "done too late",
+                vec![calibrate_done(CalibrateOutcome::Done, late)],
+                false,
+            ),
+            (
+                "deadline passed at the deadline",
+                vec![calibrate_done(
+                    CalibrateOutcome::DeadlinePassed,
+                    deadline + 5,
+                )],
+                true,
+            ),
+            (
+                "deadline passed before the deadline",
+                vec![calibrate_done(
+                    CalibrateOutcome::DeadlinePassed,
+                    deadline - 1,
+                )],
+                false,
+            ),
+            (
+                "deadline passed too late",
+                vec![calibrate_done(CalibrateOutcome::DeadlinePassed, late)],
+                false,
+            ),
+            (
+                "unspecified outcome",
+                vec![calibrate_done(CalibrateOutcome::Unspecified, 9_000)],
+                false,
+            ),
+            (
+                "two answers",
+                vec![
+                    calibrate_done(CalibrateOutcome::Done, 9_000),
+                    calibrate_done(CalibrateOutcome::Done, 9_001),
+                ],
+                false,
+            ),
+        ];
+        for (label, answers, conformant) in rows {
+            let mut report = conformant_report();
+            if let Some(caps) = report.hello.as_mut().and_then(|h| h.capabilities.as_mut()) {
+                caps.features.push(CALIBRATE_FEATURE.to_owned());
+            }
+            report.calibrate_deadline_ms = Some(deadline);
+            report.calibrate_dones = answers;
+            assert_eq!(report.calibrate_conformant(), conformant, "{label}");
+        }
+
+        let mut unsent = conformant_report();
+        if let Some(caps) = unsent.hello.as_mut().and_then(|h| h.capabilities.as_mut()) {
+            caps.features.push(CALIBRATE_FEATURE.to_owned());
+        }
+        assert!(!unsent.calibrate_conformant(), "advertised but never sent");
+    }
+
+    /// The `Result` a correct IQM solver returns: every variable at its
+    /// bound, with the consensus energy.
+    fn iqm_result() -> quip_proto::v1::Result {
+        let values = iqm_problem().upper_bounds;
+        quip_proto::v1::Result {
+            job_id: IQM_JOB_ID.to_vec(),
+            solutions: vec![quip_proto::v1::Solution {
+                energy_milli: iqm_score(&values).unwrap(),
+                spins: vec![],
+                values,
+            }],
+            meta: Some(quip_proto::v1::SamplerMeta::default()),
+            ..Default::default()
+        }
+    }
+
+    /// A conformant report from a miner that advertises `IQM_SAMPLE`, before
+    /// its IQM `Result` is folded in.
+    fn iqm_report() -> DriverReport {
+        let mut r = conformant_report();
+        r.rejects.retain(|reject| reject.job_id != IQM_JOB_ID);
+        let caps = r.hello.as_mut().unwrap().capabilities.as_mut().unwrap();
+        caps.supported_kinds.push(JobKind::IqmSample as i32);
+        r.capabilities_received = Some(caps.clone());
+        r
+    }
+
+    #[test]
+    fn an_advertised_iqm_job_needs_values_within_bounds_and_their_energy() {
+        type Edit = fn(&mut quip_proto::v1::Result);
+        let rows: [(&str, Edit, bool); 6] = [
+            ("correct", |_| {}, true),
+            (
+                "energy off by one",
+                |r| {
+                    if let Some(s) = r.solutions.first_mut() {
+                        s.energy_milli += 1;
+                    }
+                },
+                false,
+            ),
+            (
+                "a value above its bound",
+                |r| {
+                    if let Some(s) = r.solutions.first_mut() {
+                        if let Some(x) = s.values.first_mut() {
+                            *x += 1;
+                        }
+                    }
+                },
+                false,
+            ),
+            (
+                "one value short",
+                |r| {
+                    if let Some(s) = r.solutions.first_mut() {
+                        let _ = s.values.pop();
+                    }
+                },
+                false,
+            ),
+            ("no solutions", |r| r.solutions.clear(), false),
+            ("no meta", |r| r.meta = None, false),
+        ];
+        for (label, edit, ok) in rows {
+            let mut outcome = SessionOutcome {
+                iqm: Some(IqmOutcome::default()),
+                ..SessionOutcome::default()
+            };
+            let mut result = iqm_result();
+            edit(&mut result);
+            fold(&mut outcome, miner_msg::Msg::Result(result));
+            assert!(outcome.results.is_empty(), "{label}: graded apart");
+            let mut report = iqm_report();
+            report.iqm = outcome.iqm;
+            assert_eq!(report.iqm_conformant(), ok, "{label}: {:?}", report.iqm);
+            assert_eq!(report.is_conformant(), ok, "{label}");
+        }
+
+        // An advertised kind must not be refused.
+        let mut refused = iqm_report();
+        refused.iqm = Some(IqmOutcome::default());
+        refused.rejects.push(ObservedReject {
+            job_id: IQM_JOB_ID.to_vec(),
+            reason: RejectReason::UnsupportedKind as i32,
+        });
+        assert!(!refused.iqm_conformant());
+    }
+
     fn lease_result(index: u64) -> quip_proto::v1::Result {
         let generator = lease_generator();
         let spec = quip_protocol::lease::LeaseSpec::from_proto(&generator).unwrap();
@@ -2097,6 +3245,7 @@ mod tests {
                     &j,
                     &topology.edges,
                 ),
+                values: vec![],
             }],
             ..Default::default()
         }

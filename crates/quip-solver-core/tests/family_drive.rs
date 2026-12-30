@@ -105,7 +105,7 @@ const EXPLICIT_CASES: [&str; 5] = [
 /// The pinned ordered case list of `mock_sampler_family_lease`.
 fn family_binary_cases() -> Vec<Expected> {
     let mut cases: Vec<Expected> = vec![
-        ("hello-protocol-version-2", None, None),
+        ("hello-protocol-version", None, None),
         ("generators-list-family-iff-generated", None, None),
         ("session-setup", None, None),
         (
@@ -279,7 +279,7 @@ fn the_family_gate_cli_reports_and_exits_zero() {
 /// The pinned ordered case list of `mock_sampler_lease`, a generic binary.
 fn generic_binary_cases() -> Vec<Expected> {
     vec![
-        ("hello-protocol-version-2", None, None),
+        ("hello-protocol-version", None, None),
         ("generators-list-family-iff-generated", None, None),
         ("session-setup", None, None),
         (
