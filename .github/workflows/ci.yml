@@ -3,8 +3,6 @@
 # ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6.
 # After a Toolchain rebuild, replace this digest with the one that job prints.
 # GHCR must contain the digest before these jobs can start.
-# The GitLab dependency-gate include is not in this repository, so it is not
-# reproduced here.
 name: CI
 
 on:
@@ -27,6 +25,18 @@ env:
   TOOLCHAIN_IMAGE: ghcr.io/quipnetwork/quip-solver-core/ci-toolchain@sha256:58231b76b4f7c7795bc3e1306bc9521fbc31332af4e5d57fd413ea8f617337f6
 
 jobs:
+  # Blocks a stable release tag when a dependency is a prerelease or less than
+  # seven days old. On any other run it only reports. Every job that publishes
+  # waits for it.
+  dependency-gate:
+    permissions:
+      contents: read
+      packages: read
+      actions: write
+    uses: QuipNetwork/ci-templates/.github/workflows/dependency-gate.yml@a62b9d92abd5054073efccd1a169fbf834ea0070 # ci migration
+    with:
+      image_tag: v1.2.0
+
   rust:
     name: rust
     if: >-
@@ -604,7 +614,7 @@ jobs:
 
   release-npm:
     name: release-npm
-    needs: [tag-guard, validate, smoke-rust, smoke-cpp, smoke-python, smoke-typescript]
+    needs: [tag-guard, validate, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, dependency-gate]
     if: >-
       always() &&
       (github.event_name != 'pull_request' ||
@@ -614,7 +624,8 @@ jobs:
       needs.smoke-rust.result == 'success' &&
       needs.smoke-cpp.result == 'success' &&
       needs.smoke-python.result == 'success' &&
-      needs.smoke-typescript.result == 'success'
+      needs.smoke-typescript.result == 'success' &&
+      needs.dependency-gate.result == 'success'
     runs-on: [self-hosted, linux, amd64, docker]
     timeout-minutes: 30
     environment: npm
@@ -676,7 +687,7 @@ jobs:
 
   release-pypi:
     name: release-pypi
-    needs: [tag-guard, validate, wheel-linux-arm64, wheel-macos-arm64, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, release-npm]
+    needs: [tag-guard, validate, wheel-linux-arm64, wheel-macos-arm64, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, release-npm, dependency-gate]
     if: >-
       always() &&
       (github.event_name != 'pull_request' ||
@@ -689,7 +700,8 @@ jobs:
       needs.smoke-cpp.result == 'success' &&
       needs.smoke-python.result == 'success' &&
       needs.smoke-typescript.result == 'success' &&
-      needs.release-npm.result == 'success'
+      needs.release-npm.result == 'success' &&
+      needs.dependency-gate.result == 'success'
     runs-on: [self-hosted, linux, amd64, docker]
     timeout-minutes: 30
     environment: pypi
@@ -739,7 +751,7 @@ jobs:
 
   release-crates:
     name: release-crates
-    needs: [tag-guard, validate, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, release-npm, release-pypi]
+    needs: [tag-guard, validate, smoke-rust, smoke-cpp, smoke-python, smoke-typescript, release-npm, release-pypi, dependency-gate]
     if: >-
       always() &&
       (github.event_name != 'pull_request' ||
@@ -751,7 +763,8 @@ jobs:
       needs.smoke-python.result == 'success' &&
       needs.smoke-typescript.result == 'success' &&
       needs.release-npm.result == 'success' &&
-      needs.release-pypi.result == 'success'
+      needs.release-pypi.result == 'success' &&
+      needs.dependency-gate.result == 'success'
     runs-on: [self-hosted, linux, amd64, docker]
     timeout-minutes: 30
     environment: crates
